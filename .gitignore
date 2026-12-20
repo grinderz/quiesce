@@ -1,0 +1,8 @@
+/artifacts/
+/quiesce
+/quiesce.yaml
+.envrc.local
+.idea/
+.claude/
+.codex/
+.direnv/

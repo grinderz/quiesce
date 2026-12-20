@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      release_version:
+        description: Git tag of the image to test and publish
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SHELLCHECK_VERSION: 0.12.0
+      # Update together with the version. GitHub lists the digest of each release asset.
+      SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+
+      - name: Install ShellCheck
+        working-directory: ${{ runner.temp }}
+        run: |
+          release="shellcheck-v${SHELLCHECK_VERSION}"
+          archive="$release.linux.x86_64.tar.xz"
+          curl -fsSLo "$archive" "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/$archive"
+          echo "$SHELLCHECK_SHA256  $archive" | sha256sum --check --strict
+          tar -xJf "$archive" "$release/shellcheck"
+          echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
+
+      - run: make lint
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - run: make test.coverage
+
+      - name: Validate the example with the built CLI
+        run: |
+          make build
+          artifacts/quiesce validate --config examples/quiesce.yaml
+
+      - name: Check the image and binaries
+        env:
+          VERSION: ${{ inputs.release_version || 'v0.0.0' }}
+        run: make test.release
+
+      - name: Test Docker recovery with the native release binary
+        if: inputs.release_version != ''
+        run: make test.integration PULL_TEST_IMAGE=1 INTEGRATION_BIN="artifacts/release/quiesce-linux-$(go env GOHOSTARCH)"
+
+      - name: Pass the tested binaries to the image build
+        if: inputs.release_version != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-inputs
+          path: artifacts/release/
+          if-no-files-found: error
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: |
+            artifacts/coverage.out
+            artifacts/coverage.html
+          if-no-files-found: ignore
