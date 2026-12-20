@@ -1,0 +1,42 @@
+version: 1
+state_dir: /var/lib/quiesce
+control_socket: /run/quiesce/control.sock
+
+docker:
+  socket: /var/run/docker.sock
+
+defaults:
+  stop_timeout: 2m
+  ready_timeout: 3m
+  ready: running
+  exit_codes: [0]
+
+targets:
+  db:
+    docker:
+      compose: {project: reader, service: db}
+    ready: healthy
+
+  reader:
+    docker:
+      compose: {project: reader, service: app}
+    requires: [db]
+    ready: healthy
+    exit_codes: [0, 143]
+
+  dump:
+    docker:
+      compose: {project: reader, service: db-dump}
+    requires: [db]
+
+  downloads:
+    docker:
+      container: downloads
+    stop_timeout: 3m
+
+plans:
+  appdata:
+    targets: [db, reader, dump, downloads]
+    hook_owner:
+      docker:
+        container: backup-agent

@@ -1,0 +1,16 @@
+*               text=auto
+*.go            -text diff=golang
+go.mod          text eol=lf
+go.sum          text eol=lf
+*.md            text diff=markdown
+*.txt           text
+*.json          text
+*.yaml          text
+*.yml           text
+*.sh            text eol=lf
+.editorconfig   text
+.gitattributes  text
+.gitignore      text
+LICENSE         text
+Makefile        text eol=lf
+Dockerfile      text eol=lf

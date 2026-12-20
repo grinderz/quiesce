@@ -1,0 +1,60 @@
+version: "2"
+
+linters:
+  default: all
+  disable:
+    - depguard # No package allowlist.
+    - exhaustruct # Superseded by exhaustruct_v5.
+    - exhaustruct_v5 # Optional config fields use zero values.
+    - forbidigo # The CLI writes its results to stdout.
+    - godox # TODO comments can track unfinished adapter work.
+    - gomodguard # Superseded by gomodguard_v2.
+    - nlreturn # wsl_v5 handles whitespace around returns.
+    - noinlineerr # Allow short Go error checks.
+    - testpackage # Tests can exercise unexported validation helpers.
+    - wsl # Superseded by wsl_v5.
+  settings:
+    cyclop:
+      max-complexity: 20
+    dupl:
+      threshold: 250
+    funlen:
+      lines: 120
+      statements: 60
+    gocognit:
+      min-complexity: 20
+    lll:
+      line-length: 120
+    tagliatelle:
+      case:
+        rules:
+          json: snake
+          yaml: snake
+        use-field-name: true
+    varnamelen:
+      ignore-names: [err, ok, id, fn, r, w, tc, f]
+    wrapcheck:
+      ignore-package-globs:
+        - github.com/grinderz/quiesce/*
+  exclusions:
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+    rules:
+      # Table-driven tests often repeat inputs, expected strings and numbers.
+      - path: _test\.go
+        linters: [dupl, err113, funlen, goconst, mnd]
+
+formatters:
+  enable:
+    - gci
+    - gofmt
+    - gofumpt
+    - goimports
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/grinderz/quiesce)

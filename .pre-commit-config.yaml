@@ -1,0 +1,43 @@
+fail_fast: true
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-json
+      - id: check-added-large-files
+        args: [--enforce-all]
+      - id: check-merge-conflict
+        args: [--assume-in-merge]
+      - id: check-shebang-scripts-are-executable
+      - id: check-executables-have-shebangs
+      - id: check-symlinks
+      - id: mixed-line-ending
+        args: [--fix=no]
+      - id: end-of-file-fixer
+        exclude: (^|/)testdata/
+      - id: fix-byte-order-marker
+      - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
+        exclude: (^|/)testdata/
+      - id: forbid-new-submodules
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+        # The default staged-only scan misses files passed by make lint.
+        pass_filenames: true
+        entry: bash -ec 'for path; do gitleaks dir --no-banner --redact --verbose -- "$path"; done' --
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.12
+    hooks:
+      - id: actionlint
+
+  - repo: https://github.com/renovatebot/pre-commit-hooks
+    rev: 45.44.5
+    hooks:
+      - id: renovate-config-validator
+        args: [--strict]
