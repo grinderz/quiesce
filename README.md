@@ -62,14 +62,14 @@ container at a time.
 
 The [GHCR image](https://github.com/grinderz/quiesce/pkgs/container/quiesce)
 targets Linux on amd64 and arm64. Choose a published tag for both the
-daemon and the hook client. The following example uses `v0.1.0`.
+daemon and the hook client. The following example uses `0.1.0`.
 To extract the executable for the local platform without starting a
 container, run these commands in a shell with Docker access.
 
 ```sh
 (
   set -eu
-  image=ghcr.io/grinderz/quiesce:v0.1.0
+  image=ghcr.io/grinderz/quiesce:0.1.0
   id=$(docker create "$image")
   trap 'docker rm "$id" >/dev/null' EXIT
   mkdir -p "$HOME/.local/bin"
@@ -327,9 +327,9 @@ at `/var/run/docker.sock` and a local `redis:6.2-alpine` image. It creates
 disposable containers, including two competing for a loopback port.
 The regular test suite runs without Docker.
 
-The [publish workflow](.github/workflows/release.yml) runs [CI](.github/workflows/ci.yml)
-for a new stable tag such as `v0.1.0` on a commit in `main`. It publishes
-one multi-platform GHCR image under the exact tag. It skips `latest` and
-GitHub Releases. If publishing fails, check the tag and GHCR before
-retrying. To check a release locally on Linux with Docker Buildx, run
-`make test.release VERSION=v0.1.0`.
+To publish, tag a commit on `main` with a stable `X.Y.Z` version such as
+`0.1.0`. Omit the `v` prefix. The [publish workflow](.github/workflows/release.yml)
+runs [CI](.github/workflows/ci.yml) and publishes one multi-platform GHCR
+image under the exact tag. It skips `latest` and GitHub Releases. If
+publishing fails, check the tag and GHCR before retrying. To check a release
+locally on Linux with Docker Buildx, run `make test.release VERSION=0.1.0`.

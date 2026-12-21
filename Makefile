@@ -45,9 +45,9 @@ VERSION ?=
 export VERSION
 
 .PHONY: release test.release
-release: | artifacts ## Build static Linux binaries and SHA256SUMS (VERSION=vX.Y.Z)
-	if ! [[ "$$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$ ]]; then
-		echo 'Set VERSION to a stable tag such as v0.1.0' >&2
+release: | artifacts ## Build static Linux binaries and SHA256SUMS (VERSION=X.Y.Z)
+	if ! [[ "$$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$ ]]; then
+		echo 'Set VERSION to a stable tag such as 0.1.0' >&2
 		exit 1
 	fi
 	mkdir -p artifacts/release

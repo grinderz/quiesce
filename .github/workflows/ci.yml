@@ -75,7 +75,7 @@ jobs:
 
       - name: Check the image and binaries
         env:
-          VERSION: ${{ inputs.release_version || 'v0.0.0' }}
+          VERSION: ${{ inputs.release_version || '0.0.0' }}
         run: make test.release
 
       - name: Test Docker recovery with the native release binary
