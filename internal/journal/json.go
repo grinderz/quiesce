@@ -2,20 +2,46 @@ package journal
 
 import (
 	"encoding/json"
-	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 )
 
-// Keep the writer's numeric durations and legacy field matching. The v2
-// decoder rejects duplicate fields even when their case or escaping differs.
+// Use nanoseconds for timeouts and preserve nil dependency lists.
+func encodeRecord(out io.Writer, value any) error {
+	err := jsonv2.MarshalWrite(out, value, json.FormatDurationAsNano(true), jsonv2.FormatNilSliceAsNull(true))
+	if err != nil {
+		return fmt.Errorf("encode journal: %w", err)
+	}
+
+	return nil
+}
+
+// Reject unknown names, including case variants. JSON v2 also rejects
+// duplicate keys, including alternate escapes for the same name.
 func decodeRecord(in io.Reader, dst any) error {
-	err := jsonv2.UnmarshalRead(in, dst, json.DefaultOptionsV1(),
-		jsontext.AllowDuplicateNames(false), jsonv2.RejectUnknownMembers(true))
+	err := jsonv2.UnmarshalRead(in, dst, json.FormatDurationAsNano(true), jsonv2.RejectUnknownMembers(true))
 	if err != nil {
 		return fmt.Errorf("%w: %w", errInvalid, err)
 	}
 
 	return nil
+}
+
+// An older schema can fail strict decoding before we reach its version
+// (e.g. a 0.1.0 warning). Only use a second pass to explain the rejection.
+func diagnoseRunError(record io.Reader, err error) error {
+	if !errors.Is(err, jsonv2.ErrUnknownName) {
+		return err
+	}
+
+	var header struct {
+		Version int `json:"version"`
+	}
+	if jsonv2.UnmarshalRead(record, &header) == nil && header.Version > 0 && header.Version != Version {
+		return unsupportedVersion(header.Version)
+	}
+
+	return err
 }

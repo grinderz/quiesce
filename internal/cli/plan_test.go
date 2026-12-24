@@ -73,7 +73,13 @@ dump backup exited - - - skipped`
 			err := cmd.Execute()
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(stderr.String(), tc.wantErr) || stdout.Len() > 0 {
-					t.Fatalf("error %v, stdout %q, stderr %q, want %q", err, stdout.String(), stderr.String(), tc.wantErr)
+					t.Fatalf(
+						"error %v, stdout %q, stderr %q, want %q",
+						err,
+						stdout.String(),
+						stderr.String(),
+						tc.wantErr,
+					)
 				}
 
 				return
@@ -88,7 +94,8 @@ dump backup exited - - - skipped`
 				lines[i] = strings.Join(strings.Fields(line), " ")
 			}
 
-			if !strings.Contains(strings.Join(lines, "\n"), table) || !strings.Contains(stdout.String(), "backrest (running)") {
+			if !strings.Contains(strings.Join(lines, "\n"), table) ||
+				!strings.Contains(stdout.String(), "backrest (running)") {
 				t.Errorf("expected table %q, got %q", table, stdout.String())
 			}
 		})

@@ -69,7 +69,7 @@ func ReadStatus(dir string) (Status, error) {
 
 	return Status{
 		RunID: run.RunID, Plan: run.Plan, Phase: run.Phase, Elapsed: elapsed.String(),
-		Pending: run.Pending(), ActionRef: journal.ConfirmableAction(dir, run), Error: run.Error, Warning: run.Warning,
+		Pending: run.Pending(), ActionRef: journal.ConfirmableAction(dir, run), Error: run.Error, Warning: run.Warning(),
 	}, nil
 }
 

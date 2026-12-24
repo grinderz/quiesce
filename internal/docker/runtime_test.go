@@ -172,7 +172,7 @@ func TestRuntimeUncertainOutcome(t *testing.T) {
 		after  = "2026-01-01T00:00:05Z"
 	)
 
-	prior := journal.StartObservation{StartBaseline: before, StartErrorWasEmpty: new(true)}
+	prior := journal.StartObservation{StartBaseline: before, StartErrorWasEmpty: true}
 	running := container.InspectResponse{
 		ID: testID, Name: "/db", Config: &container.Config{},
 		State: &container.State{Status: container.StateRunning, Running: true},
@@ -236,9 +236,9 @@ func TestRuntimeUncertainOutcome(t *testing.T) {
 		t.Errorf("rolled back start = %v", err)
 	}
 
-	legacy := journal.StartObservation{StartBaseline: before}
-	if err := engine.AwaitSettled(t.Context(), testID, journal.Starting, legacy); !errors.Is(err, errUnsettled) {
-		t.Errorf("error with an unknown previous state = %v", err)
+	stale := journal.StartObservation{StartBaseline: before}
+	if err := engine.AwaitSettled(t.Context(), testID, journal.Starting, stale); !errors.Is(err, errUnsettled) {
+		t.Errorf("pre-existing error settled a new start = %v", err)
 	}
 
 	if err := engine.AwaitSettled(t.Context(), testID, journal.Starting, prior); err != nil {
@@ -277,7 +277,6 @@ func TestStartOutcomeAfterExit(t *testing.T) {
 		{"later with prior error", stamp, later, false, true, nil},
 		{"fresh failure", stamp, stamp, true, true, plan.ErrRefused},
 		{"previous failure", stamp, stamp, false, true, errUnsettled},
-		{"old journal", "", stamp, false, true, errUnsettled},
 		{"unchanged", stamp, stamp, true, false, errUnsettled},
 		{"extra precision", stamp, "2026-03-20T13:14:00.000000000Z", true, false, errUnsettled},
 		{"same instant in another zone", stamp, "2026-03-20T15:14:00+02:00", true, false, errUnsettled},
@@ -294,13 +293,14 @@ func TestStartOutcomeAfterExit(t *testing.T) {
 		{"later with offset", stamp, "2026-03-20T15:14:01+02:00", true, false, nil},
 		{"zero time", stamp, zero, true, false, errUnsettled},
 		{"missing baseline", "", stamp, true, false, errUnsettled},
+		{"missing baseline with new error", "", stamp, true, true, errUnsettled},
 		{"invalid baseline", "invalid", stamp, true, false, errUnsettled},
 		{"zero baseline", zero, stamp, true, false, errUnsettled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			before := journal.StartObservation{StartBaseline: tc.baseline, StartErrorWasEmpty: new(tc.wasClear)}
+			before := journal.StartObservation{StartBaseline: tc.baseline, StartErrorWasEmpty: tc.wasClear}
 
 			state := plan.Snapshot{Status: "exited", StartedAt: tc.current, HasStateError: tc.hasError}
 			if got := startOutcome(state, before); !errors.Is(got, tc.want) {
@@ -382,7 +382,8 @@ func TestRuntimeRefusals(t *testing.T) {
 			defer cancel()
 
 			err := engine.Stop(ctx, testID, 3*time.Second)
-			if err == nil || errors.Is(err, plan.ErrRefused) != tc.refused || errors.Is(err, plan.ErrStartFailureReported) {
+			if err == nil || errors.Is(err, plan.ErrRefused) != tc.refused ||
+				errors.Is(err, plan.ErrStartFailureReported) {
 				t.Fatalf("stop returned %v, want refused=%t", err, tc.refused)
 			}
 
@@ -486,7 +487,7 @@ func TestRuntimeStartServerError(t *testing.T) {
 		exchange{getContainer, running},
 	)
 
-	attempt := journal.StartObservation{StartFailureReported: true, StartErrorWasEmpty: new(false)}
+	attempt := journal.StartObservation{StartFailureReported: true}
 
 	for _, want := range []error{plan.ErrIdentity, errUnsettled, plan.ErrRefused, plan.ErrRefused, nil} {
 		if got := engine.AwaitSettled(t.Context(), testID, journal.Starting, attempt); !errors.Is(got, want) {

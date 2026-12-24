@@ -3,7 +3,8 @@
 Use the [phase transitions](recovery.md#run-transitions) to locate a
 failure. Read each row as a test of what the next worker may do with
 the **durable** record, even if the previous worker lost its reply.
-The last column names the tests that exercise each decision.
+The last column names the tests that exercise each decision. Run
+`make lint.matrix` to check these names against the tests Go discovers.
 
 ## Permission to read backup data
 
@@ -34,7 +35,7 @@ The last column names the tests that exercise each decision.
 | Caller cancels or its deadline expires | Save progress and keep the last service error. A retry rechecks ready targets and can temporarily expand `pending`. | `TestCancelledEndRetry`, `TestResumeDeadlines` |
 | Docker read times out before readiness deadline | Report a restore failure during startup. Only the target's own timeout justifies a readiness timeout. | `TestReadTimeoutIsNotReadinessTimeout`, `TestResumeDeadlines` |
 | Manual settlement races with dispatch or a new attempt | Withhold the reference during dispatch. Fail immediately on contention. Compare run, phase and attempt under lock before releasing any dependent. | `TestActionReference`, `TestSettledOverrideNeverQueues`, `TestStaleRecoveryConfirmation`, `make test.integration` |
-| Operator uses `--release` before verification | Preserve the release across interruption. Still verify the target. An unchanged target can pass without a warning. | `TestReleaseBeforeVerification` |
+| Operator uses `--release` before verification or on a retry | Persist the release before another inspection, even after a second interruption. Still check the target. A release before verification can finish cleanly if nothing changed. Reentering `verifying` always warns. | `TestReleaseBeforeVerification`, `TestReleaseOnVerificationRetry` |
 | Verification finds a removed target | Keep the warning through `--release` and recovery. A matching `end` replays it and removes the ticket. | `TestReleaseRemovedTarget`, `TestFaultsDuringRelease`, `make test.integration` |
 | Acknowledgement lost or snapshot changed | Replay only the matching receipt. Preserve a warning on retry. Exit 3 requires acknowledged recovery and ticket cleanup. | `TestTicketRecovery`, `TestManagedEndWarning`, `TestManagedEndCleanupFailure` |
 
@@ -46,7 +47,11 @@ The last column names the tests that exercise each decision.
 | Brief status probe or busy writer | Ordinary operations can retry within 100 ms. Check the deadline before the next attempt. | `TestWriterToleratesStatusProbe`, `TestWriterLockDeadline` |
 | Second interruption during recovery | Inject both faults at reachable calls and check the warning outcome independently on completion and replay. | `TestDoubleFaultsDuringEnd`, `TestDoubleFaultsAfterOwnerExitAndBegin`, `TestFaultsAfterOwnerExit`, `TestFaultsDuringEnd` |
 | Restrictive umask or concurrent creation in a prepared directory | New lock, journal and receipt must be private and usable by the owner. Never repair a competing writer's inode. | `TestRestrictiveJournalUmask`, `TestConcurrentFirstLock`, `TestIncompleteJournalLock` |
-| Duplicate JSON fields or invalid state | Reject duplicate keys and invalid phases or steps. Accept a single case variant of a field name and records missing optional fields. | `TestDuplicateJournalFields`, `TestDuplicateReceiptFields`, `TestLegacyJournalJSON`, `TestRunValidateSteps` |
+| Previous version has an active run, with or without a warning | Refuse status, recovery and new backups. Direct the operator to the original daemon. Leave the file and containers untouched. | `TestStatusRejectsPreviousJournal`, `TestUpgradeBlocksActiveRun` |
+| Only a 0.1.0 receipt remains | Never acknowledge an old ticket. A fresh hook pair succeeds without changing the old receipt. | `TestUpgradeIgnoresPreviousReceipt`, `make test.integration` |
+| Invalid journal, duplicate or unknown fields | Reject malformed identities, policies, phases, findings, steps and noncanonical keys. Do not infer a version from ambiguous JSON. | `TestRunValidate`, `TestRunValidateSteps`, `TestDuplicateJournalFields`, `TestJournalFieldNames`, `TestUnknownFieldDiagnosis`, `FuzzJournalRecord` |
+| Damaged completion receipt | Require a valid fingerprint and an explicit warning string. Reject ambiguous fields and oversized input. | `TestCleanReceipt`, `TestMalformedReceipt`, `TestDuplicateReceiptFields`, `TestLargeReceipt`, `TestReceiptReadLimit` |
+| Findings exceed the message limit | Keep every finding in the journal. Group changes before inspection failures and truncate only the display text. | `TestWarningSummary`, `TestTruncatedWarningRetry`, `TestWarningSeparatorAtLimit` |
 | Failed write before rename | Keep the prior file. Stop before dispatch if intent cannot be saved. Remove abandoned temporary files under the lock. | `TestStoreFailedSavePreservesPreviousRecord`, `TestStartCheckpointFailureStopsRecovery`, `TestLockRemovesAbandonedTemporaryFiles` |
 
 ## How to check a change

@@ -62,8 +62,6 @@ func (kind faultKind) String() string {
 	return fmt.Sprintf("fault %d", int(kind))
 }
 
-const faultTicket = "AAAAAAAAAAAAAAAAAAAAAAAAAA"
-
 var (
 	errInjected = errors.New("injected runtime failure")
 	errPending  = errors.New("injected: outcome still unknown")
@@ -156,7 +154,7 @@ func (f *faultEngine) Start(ctx context.Context, id string) error {
 			return err
 		}
 
-		if f.cfg.Targets[strings.TrimPrefix(id, "id-")].Ready == "healthy" {
+		if f.cfg.Targets[f.states[id].Name].Ready == "healthy" {
 			f.states[id].Health = "starting"
 			f.warming[id] = 2
 		}
@@ -253,7 +251,7 @@ func (f *faultEngine) call(apply func() error) error {
 func blockJournalWrites(t *testing.T, dir string, active bool) func() {
 	t.Helper()
 
-	missing := []string{"last-end.json"}
+	missing := []string{"last-end-v2.json"}
 
 	var restore func()
 	if active {
@@ -286,13 +284,13 @@ func blockJournalWrites(t *testing.T, dir string, active bool) func() {
 // A dependent may start only after every prerequisite is ready, and a
 // target that was stopped before the backup must never start.
 func (f *faultEngine) checkStart(id string) {
-	name := strings.TrimPrefix(id, "id-")
+	name := f.states[id].Name
 	if name == "manual" {
 		f.unsafe = append(f.unsafe, "started the previously stopped "+name)
 	}
 
 	for _, dep := range f.cfg.Targets[name].Requires {
-		state := f.states["id-"+dep]
+		state := f.states[testID(dep)]
 		if state.Status != "running" || f.cfg.Targets[dep].Ready == "healthy" && state.Health != "healthy" {
 			f.unsafe = append(f.unsafe, fmt.Sprintf("started %s before %s was ready", name, dep))
 		}
@@ -383,13 +381,13 @@ func countCalls(t *testing.T) (int, int) {
 	cfg, f, ctx := newFaultEngine(t, -1, crashBefore)
 	manager := coordinator.Coordinator{Runtime: f}
 
-	if _, err := manager.Begin(ctx, cfg, "daily", faultTicket); err != nil {
+	if _, err := manager.Begin(ctx, cfg, "daily", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
 	begin := f.calls
 
-	if err := manager.End(ctx, cfg.StateDir, "daily", faultTicket); err != nil {
+	if err := manager.End(ctx, cfg.StateDir, "daily", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
@@ -452,7 +450,7 @@ func recoverOnce(
 
 	attempt := func() error {
 		if end {
-			return manager.End(ctx, cfg.StateDir, "daily", faultTicket)
+			return manager.End(ctx, cfg.StateDir, "daily", testTicket)
 		}
 
 		return manager.Recover(ctx, cfg.StateDir)
@@ -494,12 +492,12 @@ func checkRestored(t *testing.T, cfg *config.Config, f *faultEngine) {
 	idle(t, cfg.StateDir)
 
 	for _, name := range []string{"db", "web", "other"} {
-		if status := f.states["id-"+name].Status; status != "running" {
+		if status := f.states[testID(name)].Status; status != "running" {
 			t.Errorf("%s left %s", name, status)
 		}
 	}
 
-	if status := f.states["id-manual"].Status; status != "exited" {
+	if status := f.states[testID("manual")].Status; status != "exited" {
 		t.Errorf("manual left %s", status)
 	}
 
@@ -530,11 +528,11 @@ func checkEndFault(t *testing.T, faultAt int, kind faultKind, second *secondFaul
 	cfg, f, ctx := newFaultEngine(t, faultAt, kind)
 	manager := coordinator.Coordinator{Runtime: f}
 
-	if _, err := manager.Begin(ctx, cfg, "daily", faultTicket); err != nil {
+	if _, err := manager.Begin(ctx, cfg, "daily", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
-	result := f.interrupt(func() error { return manager.End(ctx, cfg.StateDir, "daily", faultTicket) })
+	result := f.interrupt(func() error { return manager.End(ctx, cfg.StateDir, "daily", testTicket) })
 
 	return checkCompletion(t, f, result, true, second)
 }
@@ -579,7 +577,7 @@ func checkReceipt(t *testing.T, f *faultEngine, result error, wantWarning bool) 
 	first := check("completion", result)
 	manager := coordinator.Coordinator{Runtime: f}
 
-	replay := check("receipt", manager.End(t.Context(), f.cfg.StateDir, "daily", faultTicket))
+	replay := check("receipt", manager.End(t.Context(), f.cfg.StateDir, "daily", testTicket))
 	if replay != first {
 		t.Errorf("replayed warning %q, want %q", replay, first)
 	}
@@ -612,7 +610,7 @@ func checkBeginFault(t *testing.T, faultAt int, kind faultKind, second *secondFa
 	var granted bool
 
 	err := f.interrupt(func() error {
-		_, err := manager.Begin(ctx, cfg, "daily", faultTicket)
+		_, err := manager.Begin(ctx, cfg, "daily", testTicket)
 		granted = err == nil
 
 		return err
@@ -621,7 +619,7 @@ func checkBeginFault(t *testing.T, faultAt int, kind faultKind, second *secondFa
 	if granted {
 		// A granted backup may read data only while every writer is stopped.
 		for _, name := range []string{"db", "web", "other"} {
-			if status := f.states["id-"+name].Status; status != "exited" {
+			if status := f.states[testID(name)].Status; status != "exited" {
 				t.Fatalf("granted the backup while %s was %s", name, status)
 			}
 		}
@@ -648,14 +646,14 @@ func TestEndAfterFailedBeginRollback(t *testing.T) {
 		// The stop took effect but failed to report success. The first
 		// attempt to restore the database during rollback is refused.
 		f.onStop = func(id string) error {
-			if id == "id-db" {
+			if id == testID("db") {
 				return errInjected
 			}
 
 			return nil
 		}
 		f.onStart = func(id string) error {
-			if id == "id-db" {
+			if id == testID("db") {
 				f.states[id].Status = "exited"
 
 				return errPortTaken
@@ -664,7 +662,7 @@ func TestEndAfterFailedBeginRollback(t *testing.T) {
 			return nil
 		}
 
-		id, err := manager.Begin(ctx, cfg, "daily", faultTicket)
+		id, err := manager.Begin(ctx, cfg, "daily", testTicket)
 		if !errors.Is(err, errInjected) || !errors.Is(err, errPortTaken) {
 			t.Fatalf("begin did not report both failures: %v", err)
 		}
@@ -683,11 +681,11 @@ func TestEndAfterFailedBeginRollback(t *testing.T) {
 			t.Fatalf("wrong ticket: %v, actions %v", err, f.actions)
 		}
 
-		err = next.End(ctx, cfg.StateDir, "daily", faultTicket)
+		err = next.End(ctx, cfg.StateDir, "daily", testTicket)
 		checkRestored(t, cfg, f)
 		checkReceipt(t, f, err, false)
 
-		if !slices.Equal(f.actions[before:], []string{"start id-db", "start id-web"}) {
+		if !slices.Equal(f.actions[before:], []string{"start " + testID("db"), "start " + testID("web")}) {
 			t.Errorf("actions on end and replay: %v", f.actions[before:])
 		}
 	})
@@ -745,11 +743,11 @@ func ownerExitCalls(t *testing.T) int {
 		cfg, f, ctx := newFaultEngine(t, -1, crashBefore)
 		manager := coordinator.Coordinator{Runtime: f}
 
-		if _, err := manager.Begin(ctx, cfg, "daily", faultTicket); err != nil {
+		if _, err := manager.Begin(ctx, cfg, "daily", testTicket); err != nil {
 			t.Fatal(err)
 		}
 
-		f.states["id-backup"].Status = "exited"
+		f.states[testID("backup")].Status = "exited"
 		before := f.calls
 
 		if err := manager.Recover(ctx, cfg.StateDir); err != nil {
@@ -782,11 +780,11 @@ func checkOwnerExitFault(t *testing.T, offset int, kind faultKind, second *secon
 	cfg, f, ctx := newFaultEngine(t, -1, kind)
 	manager := coordinator.Coordinator{Runtime: f}
 
-	if _, err := manager.Begin(ctx, cfg, "daily", faultTicket); err != nil {
+	if _, err := manager.Begin(ctx, cfg, "daily", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
-	f.states["id-backup"].Status = "exited"
+	f.states[testID("backup")].Status = "exited"
 	f.at = f.calls + offset
 
 	result := f.interrupt(func() error { return manager.Recover(ctx, cfg.StateDir) })
@@ -803,11 +801,11 @@ func TestFaultsFromBackupEnded(t *testing.T) {
 		cfg, f, ctx := newFaultEngine(t, -1, cancelAfterReply)
 		manager := coordinator.Coordinator{Runtime: f}
 
-		if _, err := manager.Begin(ctx, cfg, "daily", faultTicket); err != nil {
+		if _, err := manager.Begin(ctx, cfg, "daily", testTicket); err != nil {
 			t.Fatal(err)
 		}
 
-		f.states["id-backup"].Status = "exited"
+		f.states[testID("backup")].Status = "exited"
 		f.at = f.calls
 
 		err := f.interrupt(func() error { return manager.Recover(ctx, cfg.StateDir) })
@@ -816,12 +814,12 @@ func TestFaultsFromBackupEnded(t *testing.T) {
 		}
 
 		run := readRun(t, cfg.StateDir)
-		if run.Phase != journal.BackupEnded || run.Warning != "" || len(f.actions) != 3 {
-			t.Fatalf("phase %s, warning %q, actions %v", run.Phase, run.Warning, f.actions)
+		if run.Phase != journal.BackupEnded || run.Warning() != "" || len(f.actions) != 3 {
+			t.Fatalf("phase %s, warning %q, actions %v", run.Phase, run.Warning(), f.actions)
 		}
 
 		// Another cancelled worker still cannot inspect a target.
-		f.states["id-backup"].Status = "running"
+		f.states[testID("backup")].Status = "running"
 
 		if err := manager.Recover(ctx, cfg.StateDir); !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled retry: %v", err)
@@ -844,11 +842,15 @@ func TestDoubleFaultsAfterOwnerExitAndBegin(t *testing.T) {
 
 	for call := range ownerExitCalls(t) {
 		for _, kind := range doubleKinds() {
-			checkPairs(t, fmt.Sprintf("owner exit call %d %v", call, kind), func(t *testing.T, second *secondFault) int {
-				t.Helper()
+			checkPairs(
+				t,
+				fmt.Sprintf("owner exit call %d %v", call, kind),
+				func(t *testing.T, second *secondFault) int {
+					t.Helper()
 
-				return checkOwnerExitFault(t, call, kind, second)
-			})
+					return checkOwnerExitFault(t, call, kind, second)
+				},
+			)
 		}
 	}
 
@@ -903,14 +905,14 @@ func beginWithRemovedTarget(ctx context.Context, t *testing.T, cfg *config.Confi
 
 	manager := coordinator.Coordinator{Runtime: f}
 
-	runID, err := manager.Begin(ctx, cfg, "daily", faultTicket)
+	runID, err := manager.Begin(ctx, cfg, "daily", testTicket)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	f.removed = map[string]bool{"id-other": true}
+	f.removed = map[string]bool{testID("other"): true}
 
-	if err := manager.End(ctx, cfg.StateDir, "daily", faultTicket); err == nil {
+	if err := manager.End(ctx, cfg.StateDir, "daily", testTicket); err == nil {
 		t.Fatal("end succeeded without the removed target")
 	}
 
@@ -951,12 +953,12 @@ func checkReleaseFault(t *testing.T, offset int, kind faultKind) {
 	idle(t, cfg.StateDir)
 
 	for _, name := range []string{"db", "web"} {
-		if status := f.states["id-"+name].Status; status != "running" {
+		if status := f.states[testID(name)].Status; status != "running" {
 			t.Errorf("%s left %s", name, status)
 		}
 	}
 
-	if status := f.states["id-manual"].Status; status != "exited" {
+	if status := f.states[testID("manual")].Status; status != "exited" {
 		t.Errorf("manual left %s", status)
 	}
 
@@ -966,5 +968,66 @@ func checkReleaseFault(t *testing.T, offset int, kind faultKind) {
 
 	if warning := checkReceipt(t, f, result, true); !strings.Contains(warning, "other") {
 		t.Errorf("release warning %q does not identify the missing target", warning)
+	}
+}
+
+// A second interruption must not lose a release accepted after end.
+// A fresh worker must leave that target alone without operator assistance.
+func TestReleaseOnVerificationRetry(t *testing.T) {
+	t.Parallel()
+
+	for phase, result := range map[string]error{
+		journal.BackupEnded: nil,
+		journal.Verifying:   coordinator.ErrInconsistent,
+	} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			cfg, fake := scenario(t)
+			interruptRelease(t, cfg, fake, phase)
+
+			fresh := coordinator.Coordinator{Runtime: fake}
+			if err := fresh.Recover(t.Context(), cfg.StateDir); !errors.Is(err, result) {
+				t.Fatalf("retry after %s: %v", phase, err)
+			}
+
+			idle(t, cfg.StateDir)
+
+			if len(fake.actions) != 5 || fake.states[testID("other")].Status != "exited" {
+				t.Fatalf("lost release after %s: %v", phase, fake.actions)
+			}
+		})
+	}
+}
+
+func interruptRelease(t *testing.T, cfg *config.Config, fake *engine, phase string) {
+	t.Helper()
+
+	id := begin(t, cfg, fake)
+	override := coordinator.Override{Release: []string{"other"}}
+
+	if phase == journal.BackupEnded {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		manager := coordinator.Coordinator{Runtime: fake}
+		if err := manager.End(ctx, cfg.StateDir, "daily", testTicket); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+
+		if err := manager.FinishWith(ctx, cfg.StateDir, id, override); !errors.Is(err, context.Canceled) {
+			t.Fatalf("interrupted release: %v", err)
+		}
+
+		return
+	}
+
+	interruptVerification(t, fake, cfg.StateDir, "crash")
+	probe := observedEngine{fake, func(string, plan.Snapshot) { panic(crashSignal{}) }}
+
+	err := catchCrash(func() error {
+		return coordinator.Coordinator{Runtime: probe}.FinishWith(t.Context(), cfg.StateDir, id, override)
+	})
+	if !errors.Is(err, errCrashed) {
+		t.Fatalf("expected crash on first inspection: %v", err)
 	}
 }

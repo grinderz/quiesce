@@ -90,7 +90,10 @@ func TestReadOnlyHookTickets(t *testing.T) {
 	socket := serveCLI(t, t.TempDir(), dockerSocket(t, nil))
 
 	for range 2 {
-		if _, _, err := queryCLI(t, socket, "begin", "appdata", "--ticket", path); !errors.Is(err, control.ErrRejected) {
+		if _, _, err := queryCLI(t, socket, "begin", "appdata", "--ticket", path); !errors.Is(
+			err,
+			control.ErrRejected,
+		) {
 			t.Fatalf("read-only begin returned %v", err)
 		}
 	}
@@ -384,23 +387,21 @@ func TestServeStatus(t *testing.T) {
 		}
 	})
 
-	if err := store.Save(&journal.Run{
-		Version: journal.Version, RunID: "run1", Plan: "appdata", Phase: journal.Resuming, StartedAt: time.Now().UTC(),
-		Targets: []journal.Target{{
-			Name: "db", ContainerID: "private-id", Before: "running", Step: journal.Starting, Ready: "healthy",
-			ReadyTimeout: time.Minute, StopTimeout: time.Minute, ExitCodes: []int{0},
-		}},
-	}); err != nil {
+	run := resumingRun("run1", "appdata", "db")
+	run.Targets[0].Ready = "healthy"
+
+	if err := store.Save(run); err != nil {
 		t.Fatal(err)
 	}
 
 	report := statusOutput(t, "", "", "--socket", socket, "--json")
 	if !strings.Contains(report, `"run_id":"run1"`) || !strings.Contains(report, `"pending":["db"]`) ||
-		strings.Contains(report, "private-id") {
+		strings.Contains(report, run.Targets[0].ContainerID) || strings.Contains(report, run.Owner.ContainerID) ||
+		strings.Contains(report, run.TicketHash) {
 		t.Errorf("unexpected active status %q", report)
 	}
 
-	if err := store.Clear(); err != nil {
+	if err := store.Complete(run.TicketHash, ""); err != nil {
 		t.Fatal(err)
 	}
 

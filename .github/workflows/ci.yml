@@ -23,8 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      # Renovate updates the version and the Linux x86_64 archive checksum together.
       SHELLCHECK_VERSION: 0.12.0
-      # Update together with the version. GitHub lists the digest of each release asset.
       SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
     steps:
       - uses: actions/checkout@v7
@@ -34,13 +34,15 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: true
 
       - uses: astral-sh/setup-uv@v10.4.2
 
-      - uses: actions/cache@v6
-        with:
-          path: ~/.cache/pre-commit
-          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+      - name: go vet
+        run: make lint.vet
+
+      - name: golangci-lint
+        run: make lint.golangci
 
       - name: Install ShellCheck
         working-directory: ${{ runner.temp }}
@@ -52,7 +54,22 @@ jobs:
           tar -xJf "$archive" "$release/shellcheck"
           echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
 
-      - run: make lint
+      - name: shellcheck
+        run: make lint.shellcheck
+
+      - name: Check the recovery failure matrix
+        run: make lint.matrix
+
+      - name: gitattributes
+        run: make lint.gitattributes
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+
+      - name: pre-commit
+        run: make lint.pre-commit
 
   test:
     runs-on: ubuntu-latest
@@ -65,8 +82,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: true
 
-      - run: make test.coverage
+      - name: test with coverage
+        run: make test.coverage
 
       - name: Validate the example with the built CLI
         run: |
@@ -79,7 +98,7 @@ jobs:
         run: make test.release
 
       - name: Test Docker recovery with the native release binary
-        if: inputs.release_version != ''
+        if: github.event_name == 'pull_request' || inputs.release_version != ''
         run: make test.integration PULL_TEST_IMAGE=1 INTEGRATION_BIN="artifacts/release/quiesce-linux-$(go env GOHOSTARCH)"
 
       - name: Pass the tested binaries to the image build

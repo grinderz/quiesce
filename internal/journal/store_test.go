@@ -2,8 +2,9 @@ package journal
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,19 +15,12 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
 
-func sampleRun() *Run {
-	return &Run{
-		Version: Version, RunID: "test", Plan: "demo", StartedAt: time.Now().UTC(), Phase: Preparing,
-		Targets: []Target{{
-			Name: "app", ContainerID: "id", Before: "running", Step: Pending,
-			Ready: "running", ReadyTimeout: time.Minute, StopTimeout: time.Minute, ExitCodes: []int{0},
-		}},
-	}
+func testID(name string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(name)))
 }
 
 func lockStore(t *testing.T, dir string) *Store {
@@ -63,7 +57,7 @@ func TestStore(t *testing.T) {
 		t.Errorf("empty state directory: %v", err)
 	}
 
-	run := sampleRun()
+	run := frozenRun()
 	if err := store.Save(run); err != nil {
 		t.Fatal(err)
 	}
@@ -88,8 +82,8 @@ func TestStore(t *testing.T) {
 	}
 
 	next := lockStore(t, dir)
-	if err := store.Clear(); !errors.Is(err, os.ErrClosed) {
-		t.Errorf("clear after close: %v", err)
+	if err := store.Complete(run.TicketHash, ""); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("completion after close: %v", err)
 	}
 
 	if err := store.Save(run); !errors.Is(err, os.ErrClosed) {
@@ -104,16 +98,16 @@ func TestStore(t *testing.T) {
 		t.Errorf("snapshot after reacquiring = %#v, %v, want %#v", got, err, run)
 	}
 
-	if err := next.Clear(); err != nil {
+	if err := next.Complete(run.TicketHash, ""); err != nil {
 		t.Fatal(err)
 	}
 
 	if _, err := Read(dir); !errors.Is(err, ErrIdle) {
-		t.Errorf("after clear: %v", err)
+		t.Errorf("after completion: %v", err)
 	}
 
 	if _, err := Lock(dir); !errors.Is(err, ErrBusy) {
-		t.Errorf("clear released lock: %v", err)
+		t.Errorf("completion released lock: %v", err)
 	}
 }
 
@@ -177,19 +171,13 @@ func TestWriterLockAcrossProcesses(t *testing.T) {
 func TestStoreRejectsMalformedJournal(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	run := sampleRun()
+	run := frozenRun()
 
-	data, err := json.Marshal(run)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := recordBytes(t, run)
 
 	run.Version++
 
-	badVersion, err := json.Marshal(run)
-	if err != nil {
-		t.Fatal(err)
-	}
+	badVersion := recordBytes(t, run)
 
 	valid := string(data)
 	for _, text := range []string{
@@ -210,7 +198,7 @@ func TestStoreFailedSavePreservesPreviousRecord(t *testing.T) {
 	dir := t.TempDir()
 	store := lockStore(t, dir)
 
-	run := sampleRun()
+	run := frozenRun()
 	if err := store.Save(run); err != nil {
 		t.Fatal(err)
 	}
@@ -247,11 +235,11 @@ func TestStoreRejectsSymlinks(t *testing.T) {
 	}
 
 	store := lockStore(t, dir)
-	if err := store.Save(sampleRun()); err == nil {
+	if err := store.Save(frozenRun()); err == nil {
 		t.Error("overwrote a symlink")
 	}
 
-	if err := store.Clear(); err == nil {
+	if err := store.Complete(testID("ticket"), ""); err == nil {
 		t.Error("removed a symlink")
 	}
 
@@ -270,7 +258,7 @@ func TestAtomicReads(t *testing.T) {
 	dir := t.TempDir()
 	store := lockStore(t, dir)
 
-	run := sampleRun()
+	run := frozenRun()
 	if err := store.Save(run); err != nil {
 		t.Fatal(err)
 	}
@@ -317,11 +305,13 @@ func TestPrivateWriterAndReceipt(t *testing.T) {
 	}
 
 	store := lockStore(t, dir)
-	if err := store.Save(sampleRun()); err != nil {
+	run := frozenRun()
+
+	if err := store.Save(run); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := store.Complete("one", "db changed"); err != nil {
+	if err := store.Complete(run.TicketHash, "db changed"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -334,11 +324,11 @@ func TestPrivateWriterAndReceipt(t *testing.T) {
 	}
 
 	store = lockStore(t, dir)
-	if done, warning, err := store.Completed("one"); err != nil || !done || warning != "db changed" {
+	if done, warning, err := store.Completed(run.TicketHash); err != nil || !done || warning != "db changed" {
 		t.Fatalf("lost receipt after restart: %q, %v", warning, err)
 	}
 
-	if done, _, err := store.Completed("other"); err != nil || done {
+	if done, _, err := store.Completed(testID("other")); err != nil || done {
 		t.Fatalf("wrong receipt matched: %v", err)
 	}
 
@@ -351,34 +341,37 @@ func TestPrivateWriterAndReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if done, _, err := store.Completed("one"); err == nil || done {
+	if done, _, err := store.Completed(run.TicketHash); err == nil || done {
 		t.Fatal("corrupt receipt passed validation")
 	}
 }
 
-func TestLegacyReceipt(t *testing.T) {
+func TestCleanReceipt(t *testing.T) {
 	t.Parallel()
-
 	dir := t.TempDir()
-
-	// Earlier versions stored the key as a JSON string.
-	if err := os.WriteFile(filepath.Join(dir, receiptFile), []byte(`"one"`+"\n"), fileMode); err != nil {
-		t.Fatal(err)
-	}
-
 	store := lockStore(t, dir)
-	if done, warning, err := store.Completed("one"); err != nil || !done || warning != "" {
-		t.Fatalf("legacy receipt = %t, %q, %v", done, warning, err)
-	}
+	run := frozenRun()
 
-	if err := store.Complete("two", ""); err != nil {
+	if err := store.Save(run); err != nil {
 		t.Fatal(err)
 	}
 
-	// A downgraded daemon expects the same string for a clean completion.
-	data, err := os.ReadFile(filepath.Join(dir, receiptFile))
-	if err != nil || string(data) != "\"two\"\n" {
-		t.Fatalf("clean receipt = %q, %v", data, err)
+	for _, key := range []string{"", "not-a-fingerprint", strings.Repeat("A", 64)} {
+		if err := store.Complete(key, ""); !errors.Is(err, errInvalid) {
+			t.Errorf("accepted invalid key %q: %v", key, err)
+		}
+	}
+
+	if got, err := store.Read(); err != nil || !reflect.DeepEqual(got, run) {
+		t.Fatalf("invalid key discarded the active run: %v", err)
+	}
+
+	if err := store.Complete(run.TicketHash, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if done, warning, err := store.Completed(run.TicketHash); err != nil || !done || warning != "" {
+		t.Fatalf("clean receipt = %t, %q, %v", done, warning, err)
 	}
 }
 
@@ -387,91 +380,43 @@ func TestMalformedReceipt(t *testing.T) {
 
 	dir := t.TempDir()
 	store := lockStore(t, dir)
+	key := testID("ticket")
+	valid := `{"key":"` + key + `","warning":""}`
 
 	for _, invalid := range []string{
-		`"one"{}`, `{"key":"one"}{"key":"two"}`, `{"key":"one"}!`,
-		`{"key":"one","extra":true}`, `{"warning":"missing key"}`,
+		`"` + key + `"`, valid + valid, valid + "!", `{"extra":true,` + valid[1:],
+		`{"warning":"missing key"}`, `{"key":"` + key + `"}`, `{"key":"` + key + `","warning":null}`,
+		`{"key":"one","warning":""}`, `{"key":"` + strings.Repeat("A", 64) + `","warning":""}`,
+		`{"key":"` + key + `","warning":"` + strings.Repeat("a", warningLimit+1) + `"}`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, receiptFile), []byte(invalid), fileMode); err != nil {
 			t.Fatal(err)
 		}
 
-		if done, _, err := store.Completed("one"); done || err == nil {
-			t.Errorf("accepted corrupt receipt %s", invalid)
+		if done, _, err := store.Completed(key); done || !errors.Is(err, errInvalid) {
+			t.Errorf("accepted corrupt receipt %.120s", invalid)
 		}
-	}
-}
-
-func TestLegacyActiveWarning(t *testing.T) {
-	t.Parallel()
-	store := lockStore(t, t.TempDir())
-	run := sampleRun()
-	run.Phase = Resuming
-	run.Warning = strings.Repeat("db, ", 20_000)
-
-	if err := store.Save(run); err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := store.Read()
-	if err != nil || got.Warning != BoundWarning(run.Warning) {
-		t.Fatalf("active warning differs from the completion receipt: %v", err)
 	}
 }
 
 func TestLargeReceipt(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	path := filepath.Join(dir, receiptFile)
-	store := lockStore(t, dir)
-	key := strings.Repeat("a", 64)
-	warning := strings.Repeat("db, ", 20_000) + "web changed during the backup"
-	bounded := BoundWarning(warning)
+	store := lockStore(t, t.TempDir())
+	key := testID("ticket")
 
-	if !strings.HasPrefix(bounded, "db, ") || !strings.HasSuffix(bounded, "(warning truncated)") {
-		t.Fatal("expected an explicit truncation notice")
-	}
-
-	if !utf8.ValidString(BoundWarning(strings.Repeat("\u20ac", 30_000))) {
-		t.Fatal("split a character at the warning boundary")
-	}
-
-	// A previous daemon could write more than its reader accepted.
-	legacy, err := json.Marshal(receipt{Key: key, Warning: warning})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.WriteFile(path, legacy, fileMode); err != nil {
-		t.Fatal(err)
-	}
-
-	if done, got, err := store.Completed(key); err != nil || !done || got != bounded {
-		t.Fatalf("cannot retry with old oversized receipt: %v", err)
-	}
-
-	if done, _, err := store.Completed("new-ticket"); err != nil || done {
-		t.Fatalf("old receipt blocks a new backup: %v", err)
-	}
-
+	// Each byte expands to a six-character JSON escape.
+	warning := strings.Repeat("\x00", warningLimit)
 	if err := store.Complete(key, warning); err != nil {
 		t.Fatal(err)
 	}
 
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) >= 64<<10 {
-		t.Fatalf("unexpected receipt size %d: %v", len(data), err)
+	if err := store.Complete(key, warning+"x"); !errors.Is(err, errInvalid) {
+		t.Errorf("accepted oversized warning: %v", err)
 	}
 
-	// A string-only reader must fail closed on a warning.
-	var oldKey string
-	if err := json.Unmarshal(data, &oldKey); err == nil {
-		t.Fatal("a warning was published as a clean completion")
-	}
-
-	if done, got, err := store.Completed(key); err != nil || !done || got != bounded {
-		t.Fatalf("cannot retry with new receipt: %v", err)
+	if done, got, err := store.Completed(key); err != nil || !done || got != warning {
+		t.Fatalf("cannot replay large receipt (%d bytes): %v", len(got), err)
 	}
 }
 
@@ -482,15 +427,16 @@ func TestReceiptReadLimit(t *testing.T) {
 	path := filepath.Join(dir, receiptFile)
 	store := lockStore(t, dir)
 
-	// A corrupt file may have a complete JSON value in the first 4 MiB.
-	const valid = `{"key":"one"}`
+	// A corrupt file may have a complete JSON value before the limit.
+	key := testID("ticket")
+	valid := `{"key":"` + key + `","warning":""}`
+	data := valid + strings.Repeat(" ", maxReceipt-len(valid)+1)
 
-	data := valid + strings.Repeat(" ", maxReceipt-len(valid)) + "!"
 	if err := os.WriteFile(path, []byte(data), fileMode); err != nil {
 		t.Fatal(err)
 	}
 
-	done, _, err := store.Completed("one")
+	done, _, err := store.Completed(key)
 	if done || !errors.Is(err, errInvalid) || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("accepted prefix of an oversized receipt: %v", err)
 	}
@@ -501,10 +447,10 @@ func TestLockRemovesAbandonedTemporaryFiles(t *testing.T) {
 
 	dir := t.TempDir()
 	token := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	abandoned := []string{tempPrefix + token + tempSuffix, ".active-" + strings.Repeat("7", 26) + tempSuffix}
+	abandoned := []string{tempPrefix + token + tempSuffix, tempPrefix + strings.Repeat("7", 26) + tempSuffix}
 	kept := []string{
 		"notes.tmp", tempPrefix + token, ".active-config.tmp", ".journal-other.tmp",
-		".active-" + token[1:] + tempSuffix, tempPrefix + token + "A" + tempSuffix,
+		".active-" + token + tempSuffix, tempPrefix + token[1:] + tempSuffix, tempPrefix + token + "A" + tempSuffix,
 		tempPrefix + strings.Repeat("0", 26) + tempSuffix,
 	}
 

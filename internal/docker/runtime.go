@@ -152,7 +152,7 @@ func startOutcome(state plan.Snapshot, attempt journal.StartObservation) error {
 	// State.Error survives across requests on the same container.
 	// A stale error can coexist with a queued start. Treating it as a new
 	// refusal could let that start run during the next backup.
-	if attempt.StartErrorWasEmpty != nil && *attempt.StartErrorWasEmpty && state.HasStateError {
+	if attempt.StartErrorWasEmpty && state.HasStateError {
 		return fmt.Errorf("%w: Docker recorded a new start error", plan.ErrRefused)
 	}
 

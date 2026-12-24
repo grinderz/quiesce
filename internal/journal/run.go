@@ -4,6 +4,7 @@ package journal
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"time"
 
@@ -38,9 +39,15 @@ const (
 	Released = "released"
 )
 
-const Version = 1
+const Version = 2
 
-var errInvalid = errors.New("invalid journal")
+var (
+	errInvalid = errors.New("invalid journal")
+	hexID      = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+// Both Docker IDs and ticket fingerprints are full lowercase SHA-256 digests.
+func validID(id string) bool { return hexID.MatchString(id) }
 
 type Run struct {
 	Version    int       `json:"version"`
@@ -48,15 +55,15 @@ type Run struct {
 	Plan       string    `json:"plan"`
 	Phase      string    `json:"phase"`
 	StartedAt  time.Time `json:"started_at"`
-	Owner      *Owner    `json:"owner,omitempty"`
-	TicketHash string    `json:"ticket_hash,omitempty"`
+	Owner      *Owner    `json:"owner"`
+	TicketHash string    `json:"ticket_hash"`
 	// Attempts distinguishes successive Docker requests even if the same
 	// target returns to the same step while an operator waits for the lock.
-	Attempts uint64   `json:"attempts,omitempty"`
+	Attempts uint64   `json:"attempts,omitzero"`
 	Targets  []Target `json:"targets"`
 	Error    string   `json:"error,omitempty"`
-	// Warning survives retries and reports a backup that may be inconsistent.
-	Warning string `json:"warning,omitempty"`
+	// An interruption can hide a transient change before its first checkpoint.
+	VerificationInterrupted bool `json:"verification_interrupted,omitzero"`
 }
 
 // Owner pins a hook to the original container lifetime.
@@ -72,7 +79,8 @@ type Target struct {
 
 	Name          string        `json:"name"`
 	ContainerID   string        `json:"container_id"`
-	ContainerName string        `json:"container_name,omitempty"`
+	ContainerName string        `json:"container_name"`
+	Finding       Finding       `json:"finding,omitempty"`
 	Before        string        `json:"before"`
 	Step          string        `json:"step"`
 	Requires      []string      `json:"requires"`
@@ -81,23 +89,20 @@ type Target struct {
 	StopTimeout   time.Duration `json:"stop_timeout"`
 	ExitCodes     []int         `json:"exit_codes"`
 	ExitCode      *int          `json:"exit_code,omitempty"`
-	OOMKilled     bool          `json:"oom_killed,omitempty"`
+	OOMKilled     bool          `json:"oom_killed,omitzero"`
 	// ContainerStartedAt is the runtime's start time observed before the
 	// first stop. Stopping keeps it, so any later value reveals a restart.
 	ContainerStartedAt string `json:"container_started_at,omitempty"`
 }
 
-// StartObservation belongs to a single start intent. Keep the existing
-// start_baseline key so a pending request can survive an upgrade. Only a
-// recorded clean state can establish that a later error is new. Keep false
-// explicit so older readers reject a pending retry with a pre-existing
-// error. A nil flag indicates that no observation was recorded.
+// StartObservation belongs to a single start intent. Only a recorded
+// clean state establishes that a later Docker error is new.
 type StartObservation struct {
 	StartBaseline      string `json:"start_baseline,omitempty"`
-	StartErrorWasEmpty *bool  `json:"start_error_was_empty,omitempty"`
+	StartErrorWasEmpty bool   `json:"start_error_was_empty,omitzero"`
 	// Only the reply to this attempt can set this flag. An error seen
 	// during inspection could belong to an earlier attempt.
-	StartFailureReported bool `json:"start_failure_reported,omitempty"`
+	StartFailureReported bool `json:"start_failure_reported,omitzero"`
 }
 
 func (run *Run) Pending() []string {
@@ -123,14 +128,30 @@ func (run *Run) ActionRef() string {
 	return ""
 }
 
+func unsupportedVersion(version int) error {
+	return fmt.Errorf("%w: unsupported version %d, finish recovery with the original daemon", errInvalid, version)
+}
+
 // Validate rejects incomplete records before they can authorize a restart.
 func (run *Run) Validate() error {
-	if run == nil || run.Version != Version {
-		return fmt.Errorf("%w: unsupported version", errInvalid)
+	if run == nil {
+		return fmt.Errorf("%w: missing run", errInvalid)
+	}
+
+	if run.Version != Version {
+		return unsupportedVersion(run.Version)
 	}
 
 	if run.RunID == "" || run.Plan == "" || run.StartedAt.IsZero() || len(run.Targets) == 0 {
 		return fmt.Errorf("%w: incomplete run", errInvalid)
+	}
+
+	if !validID(run.TicketHash) {
+		return fmt.Errorf("%w: invalid ticket fingerprint", errInvalid)
+	}
+
+	if run.VerificationInterrupted && run.Phase != Resuming {
+		return fmt.Errorf("%w: interruption outside resume", errInvalid)
 	}
 
 	switch run.Phase {
@@ -144,7 +165,7 @@ func (run *Run) Validate() error {
 	all := make(map[string][]string, len(run.Targets))
 	for _, target := range run.Targets {
 		_, duplicate := all[target.Name]
-		if target.Name == "" || target.ContainerID == "" || duplicate || ids[target.ContainerID] {
+		if target.Name == "" || duplicate || ids[target.ContainerID] {
 			return fmt.Errorf("%w: missing or repeated target identity %q", errInvalid, target.Name)
 		}
 
@@ -187,7 +208,7 @@ func (run *Run) Order() (graph.Order, error) {
 }
 
 func (owner *Owner) validate(ids map[string]bool) error {
-	if owner != nil && (owner.ContainerID == "" || owner.StartedAt.IsZero() || ids[owner.ContainerID]) {
+	if owner == nil || !validID(owner.ContainerID) || owner.StartedAt.IsZero() || ids[owner.ContainerID] {
 		return fmt.Errorf("%w: invalid hook owner", errInvalid)
 	}
 
@@ -195,6 +216,20 @@ func (owner *Owner) validate(ids map[string]bool) error {
 }
 
 func (target Target) validate(phase string) error {
+	if !validID(target.ContainerID) || target.ContainerName == "" {
+		return fmt.Errorf("%w: invalid container identity", errInvalid)
+	}
+
+	if target.Finding != "" {
+		if phase != Verifying && phase != Resuming {
+			return fmt.Errorf("%w: finding outside verification or resume", errInvalid)
+		}
+
+		if target.Finding != Changed && target.Finding != Unverified {
+			return fmt.Errorf("%w: unknown finding %q", errInvalid, target.Finding)
+		}
+	}
+
 	if !target.validStep(phase) {
 		return fmt.Errorf("inconsistent step %q for %q in phase %q: %w", target.Step, target.Before, phase, errInvalid)
 	}
@@ -204,7 +239,7 @@ func (target Target) validate(phase string) error {
 		Ready: target.Ready, ExitCodes: target.ExitCodes,
 	}
 
-	return policy.ValidateRecorded()
+	return policy.Validate()
 }
 
 func (target Target) validStep(phase string) bool {

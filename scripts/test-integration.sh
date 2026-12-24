@@ -14,7 +14,7 @@ engine image inspect "$image" >/dev/null || {
     exit 1
 }
 
-bin=${INTEGRATION_BIN:-./artifacts/quiesce}
+bin=${INTEGRATION_BIN:?Run make test.integration}
 "$bin" --version
 tmp=$(mktemp -d /tmp/quiesce-test.XXXXXXXXXXXX)
 prefix=${tmp##*/}
@@ -162,6 +162,27 @@ for path in "$socket" "$socket.lock" "$tmp/state/journal.lock"; do
     [[ $(stat -c %a "$path") == 600 ]]
 done
 wait_for healthy
+
+echo "Complete the first backup with a clean 0.1.0 receipt still on disk"
+printf '"%064d"\n' 0 >"$tmp/state/last-end.json"
+client begin single --ticket "$tmp/upgrade"
+stopped app
+cp "$journal" "$tmp/upgrade.json"
+client end single --ticket "$tmp/upgrade"
+[[ ! -e $tmp/upgrade ]]
+restored
+python3 -IB - "$tmp" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+run = json.loads((root / "upgrade.json").read_bytes())
+assert run["version"] == 2 and run["phase"] == "backing_up"
+assert json.loads((root / "state/last-end.json").read_bytes()) == "0" * 64
+receipt = json.loads((root / "state/last-end-v2.json").read_bytes())
+assert receipt == {"key": run["ticket_hash"], "warning": ""}
+PY
 
 echo "Reject auto-removal before stopping any target"
 before=$(inspect app StartedAt)

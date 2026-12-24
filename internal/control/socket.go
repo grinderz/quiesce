@@ -21,7 +21,9 @@ const (
 
 var (
 	errSocketPath = errors.New("control socket must be an absolute, clean path")
-	errSocketDir  = errors.New("control socket directory must be owned by the daemon user and writable only by that user")
+	errSocketDir  = errors.New(
+		"control socket directory must be owned by the daemon user and writable only by that user",
+	)
 	errSocketMode = errors.New("expected a private Unix socket")
 )
 

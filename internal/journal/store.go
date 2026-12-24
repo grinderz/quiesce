@@ -1,9 +1,7 @@
 package journal
 
 import (
-	"bytes"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,28 +9,25 @@ import (
 	"regexp"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
 
 const (
 	activeFile  = "active.json"
-	receiptFile = "last-end.json"
+	receiptFile = "last-end-v2.json"
 	fileMode    = 0o600
 	dirMode     = 0o700
 	lockFile    = "journal.lock"
 	tempPrefix  = ".journal-"
 	tempSuffix  = ".tmp"
 	tempIDLen   = 26
-	maxReceipt  = 4 << 20
 	dirFlags    = unix.O_DIRECTORY | unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	fileFlags   = unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
 )
 
 var (
-	// Older versions used .active- for the same random base32 suffix.
-	temporaryName = regexp.MustCompile(fmt.Sprintf(`^\.(journal|active)-[A-Z2-7]{%d}\.tmp$`, tempIDLen))
+	temporaryName = regexp.MustCompile(fmt.Sprintf(`^\.journal-[A-Z2-7]{%d}\.tmp$`, tempIDLen))
 	errUnsafeDir  = errors.New("state directory must be owned by the daemon user and writable only by that user")
 	ErrIdle       = errors.New("no active run")
 	ErrBusy       = errors.New("journal is locked")
@@ -254,16 +249,12 @@ func decode(file *os.File) (*Run, error) {
 	var run Run
 
 	if err := decodeRecord(file, &run); err != nil {
-		return nil, err
+		return nil, diagnoseRunError(io.NewSectionReader(file, 0, info.Size()), err)
 	}
 
 	if err := run.Validate(); err != nil {
 		return nil, err
 	}
-
-	// Older active records can carry a longer warning than the receipt.
-	// Normalize before returning the first end result or a status response.
-	run.Warning = BoundWarning(run.Warning)
 
 	return &run, nil
 }
@@ -281,28 +272,20 @@ func (s *Store) Save(run *Run) error {
 }
 
 type receipt struct {
-	Key     string `json:"key"`
-	Warning string `json:"warning,omitempty"`
+	Key string `json:"key"`
+	// An empty string is clean. A missing result must not acknowledge a backup.
+	Warning *string `json:"warning"`
 }
 
-// Leave room for the key and JSON framing in a 64 KiB receipt.
 const (
-	WarningLimit  = 63 << 10
-	WarningSuffix = "... (warning truncated)"
+	warningLimit  = 63 << 10
+	warningSuffix = "... (warning truncated)"
+	// JSON can escape each byte as six ASCII characters. Allow room for the key and framing.
+	maxReceipt = 6*warningLimit + 128
 )
 
-// BoundWarning keeps the original response and later retries consistent.
-func BoundWarning(warning string) string {
-	if len(warning) <= WarningLimit {
-		return warning
-	}
-
-	end := WarningLimit - len(WarningSuffix)
-	for end > 0 && !utf8.RuneStart(warning[end]) {
-		end--
-	}
-
-	return warning[:end] + WarningSuffix
+func (r receipt) valid() bool {
+	return validID(r.Key) && r.Warning != nil && len(*r.Warning) <= warningLimit
 }
 
 // Complete retains one fingerprint for a retried end, including when
@@ -312,23 +295,17 @@ func (s *Store) Complete(key, warning string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if key != "" {
-		// Keep clean completions readable after a downgrade. Older readers
-		// must reject a warning rather than acknowledge it as a clean backup.
-		var value any = key
-		if warning != "" {
-			value = receipt{Key: key, Warning: BoundWarning(warning)}
-		}
+	saved := receipt{Key: key, Warning: &warning}
+	if !saved.valid() {
+		return fmt.Errorf("%w: invalid end receipt", errInvalid)
+	}
 
-		if err := s.publish(receiptFile, value); err != nil {
-			return err
-		}
+	if err := s.publish(receiptFile, saved); err != nil {
+		return err
 	}
 
 	return s.clear()
 }
-
-func (s *Store) Clear() error { return s.Complete("", "") }
 
 // Completed reports whether key matches the last receipt and returns its warning.
 func (s *Store) Completed(key string) (bool, string, error) {
@@ -350,19 +327,20 @@ func (s *Store) Completed(key string) (bool, string, error) {
 
 	f := os.NewFile(uintptr(receiptFD), receiptFile)
 
-	// Older writers could exceed 64 KiB. Read up to the client's 4 MiB
-	// response limit, then trim the warning for replay.
-	data, err := io.ReadAll(io.LimitReader(f, maxReceipt+1))
+	var saved receipt
+
+	limit := io.LimitedReader{R: f, N: maxReceipt + 1}
+
+	err = decodeRecord(&limit, &saved)
+	if limit.N == 0 {
+		err = fmt.Errorf("%w: end receipt exceeds %d bytes", errInvalid, maxReceipt)
+	}
+
 	if err = errors.Join(err, f.Close()); err != nil {
 		return false, "", fmt.Errorf("read completion receipt: %w", err)
 	}
 
-	if len(data) > maxReceipt {
-		return false, "", fmt.Errorf("%w: end receipt exceeds %d bytes", errInvalid, maxReceipt)
-	}
-
-	saved, ok := parseReceipt(data)
-	if !ok {
+	if !saved.valid() {
 		return false, "", fmt.Errorf("%w: invalid end receipt", errInvalid)
 	}
 
@@ -370,23 +348,7 @@ func (s *Store) Completed(key string) (bool, string, error) {
 		return false, "", nil
 	}
 
-	return true, BoundWarning(saved.Warning), nil
-}
-
-func parseReceipt(data []byte) (receipt, bool) {
-	var saved receipt
-
-	// Earlier versions stored only the key as a JSON string.
-	var dst any = &saved
-	if bytes.HasPrefix(bytes.TrimSpace(data), []byte(`"`)) {
-		dst = &saved.Key
-	}
-
-	if err := decodeRecord(bytes.NewReader(data), dst); err != nil || saved.Key == "" {
-		return receipt{}, false
-	}
-
-	return saved, true
+	return true, *saved.Warning, nil
 }
 
 // A crash during publish can leave a temporary file behind. Only the lock
@@ -442,7 +404,7 @@ func (s *Store) publish(name string, value any) error {
 	file := os.NewFile(uintptr(fileFD), tmp)
 
 	if err = ensurePrivateFile(fileFD, true); err == nil {
-		err = json.NewEncoder(file).Encode(value)
+		err = encodeRecord(file, value)
 	}
 
 	if err == nil {

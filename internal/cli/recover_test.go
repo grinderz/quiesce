@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -10,6 +11,19 @@ import (
 	"github.com/grinderz/quiesce/internal/coordinator"
 	"github.com/grinderz/quiesce/internal/journal"
 )
+
+func recoveryRun(phase, step string) *journal.Run {
+	return &journal.Run{
+		Version: journal.Version, RunID: "one", Plan: "daily", Phase: phase, StartedAt: time.Now(),
+		Owner:      &journal.Owner{ContainerID: strings.Repeat("a", 64), StartedAt: time.Now()},
+		TicketHash: strings.Repeat("b", 64),
+		Targets: []journal.Target{{
+			Name: "db", ContainerID: strings.Repeat("c", 64), ContainerName: "db",
+			Before: "running", Step: step, Ready: "running",
+			ReadyTimeout: time.Minute, StopTimeout: time.Minute, ExitCodes: []int{0},
+		}},
+	}
+}
 
 func TestRecoverWhileGrantPending(t *testing.T) {
 	t.Parallel()
@@ -20,13 +34,9 @@ func TestRecoverWhileGrantPending(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		run := &journal.Run{
-			Version: journal.Version, RunID: "one", Plan: "daily", Phase: journal.Preparing, StartedAt: time.Now(),
-			Targets: []journal.Target{{
-				Name: "db", ContainerID: "id-db", Before: "running", Step: journal.Stopped, ExitCode: new(int),
-				StopTimeout: time.Minute, ReadyTimeout: time.Minute, Ready: "running", ExitCodes: []int{0},
-			}},
-		}
+		run := recoveryRun(journal.Preparing, journal.Stopped)
+		run.Targets[0].ExitCode = new(int)
+
 		if err := store.Save(run); err != nil {
 			t.Fatal(err)
 		}
@@ -62,13 +72,9 @@ func TestSettledOverrideNeverQueues(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		run := &journal.Run{
-			Version: journal.Version, RunID: "one", Plan: "daily", Phase: journal.Resuming, StartedAt: time.Now(),
-			Attempts: 5, Targets: []journal.Target{{
-				Name: "db", ContainerID: "id-db", Before: "running", Step: journal.Starting,
-				StopTimeout: time.Minute, ReadyTimeout: time.Minute, Ready: "running", ExitCodes: []int{0},
-			}},
-		}
+		run := recoveryRun(journal.Resuming, journal.Starting)
+		run.Attempts = 5
+
 		if err := store.Save(run); err != nil {
 			t.Fatal(err)
 		}

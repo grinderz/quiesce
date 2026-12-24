@@ -153,11 +153,12 @@ func (tx *resumePass) completeResume(ctx context.Context) error {
 		return errors.Join(append(failures, tx.store.Save(tx.run))...)
 	}
 
-	if err := tx.store.Complete(tx.run.TicketHash, tx.run.Warning); err != nil {
+	warning := tx.run.Warning()
+	if err := tx.store.Complete(tx.run.TicketHash, warning); err != nil {
 		return err
 	}
 
-	return inconsistency(tx.run.Warning)
+	return inconsistency(warning)
 }
 
 // Recheck each prerequisite immediately before releasing a dependent.
@@ -317,7 +318,7 @@ func (tx transaction) start(ctx context.Context, target *journal.Target, before 
 	tx.run.Attempts++
 	target.StartObservation = journal.StartObservation{
 		StartBaseline:      before.StartedAt,
-		StartErrorWasEmpty: new(!before.HasStateError),
+		StartErrorWasEmpty: !before.HasStateError,
 	}
 
 	if err := tx.checkpoint(target, journal.Starting); err != nil {

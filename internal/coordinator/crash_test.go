@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -18,9 +17,10 @@ type crashSignal struct{}
 
 // The runtime keeps the container state when a coordinator disappears.
 type crashRuntime struct {
+	*engine
+
 	t           *testing.T
 	dir, failAt string
-	running     bool
 	calls       []string
 }
 
@@ -29,37 +29,23 @@ func (rt *crashRuntime) Resolve(ctx context.Context, selector config.Selector) (
 		rt.t.Fatal("recovery resolved a name instead of inspecting the recorded ID")
 	}
 
-	return rt.Inspect(ctx, "id-"+*selector.Container)
-}
-
-func (rt *crashRuntime) Inspect(_ context.Context, id string) (plan.Snapshot, error) {
-	status := "exited"
-	if id == "id-web" && rt.running {
-		status = "running"
-	}
-
-	return plan.Snapshot{ID: id, Name: strings.TrimPrefix(id, "id-"), Status: status}, nil
-}
-
-// Fake calls have no asynchronous side effects after the simulated crash.
-func (*crashRuntime) AwaitSettled(context.Context, string, string, journal.StartObservation) error {
-	return nil
+	return rt.engine.Resolve(ctx, selector)
 }
 
 func (rt *crashRuntime) Stop(_ context.Context, id string, _ time.Duration) error {
-	rt.transition(id, journal.Stopping, false)
+	rt.transition(id, journal.Stopping, "exited")
 	return nil
 }
 
 func (rt *crashRuntime) Start(_ context.Context, id string) error {
-	rt.transition(id, journal.Starting, true)
+	rt.transition(id, journal.Starting, "running")
 	return nil
 }
 
-func (rt *crashRuntime) transition(id, step string, running bool) {
+func (rt *crashRuntime) transition(id, step, status string) {
 	rt.t.Helper()
 
-	if id != "id-web" {
+	if id != testID("other") {
 		rt.t.Fatalf("unexpected %s for %q", step, id)
 	}
 
@@ -83,7 +69,7 @@ func (rt *crashRuntime) transition(id, step string, running bool) {
 
 	rt.calls = append(rt.calls, step)
 	rt.crash("before " + step)
-	rt.running = running
+	rt.states[id].Status = status
 	rt.crash("after " + step)
 }
 
@@ -106,12 +92,11 @@ func (rt *crashRuntime) interrupt(cfg *config.Config) {
 
 	first := coordinator.Coordinator{Runtime: rt}
 
-	runID, err := first.Prepare(rt.t.Context(), cfg, "daily", coordinator.Command)
-	if err != nil {
+	if _, err := first.Begin(rt.t.Context(), cfg, "daily", testTicket); err != nil {
 		rt.t.Fatal(err)
 	}
 
-	if err := first.Finish(rt.t.Context(), cfg.StateDir, runID); err != nil {
+	if err := first.End(rt.t.Context(), cfg.StateDir, "daily", testTicket); err != nil {
 		rt.t.Fatal(err)
 	}
 }
@@ -138,14 +123,6 @@ func (rt *crashRuntime) recoverTwice() {
 func TestRecoverCrash(t *testing.T) {
 	t.Parallel()
 
-	const input = `version: 1
-targets:
-  app: {docker: {container: web}}
-  job: {docker: {container: dump}}
-plans:
-  daily: {targets: [app, job]}
-`
-
 	for _, tc := range []struct {
 		point string
 		want  []string
@@ -158,20 +135,18 @@ plans:
 		t.Run(tc.point, func(t *testing.T) {
 			t.Parallel()
 
-			cfg, err := config.Decode(strings.NewReader(input))
-			if err != nil {
-				t.Fatal(err)
+			cfg, fake := scenario(t)
+			cfg.Plans["daily"] = config.Plan{
+				Targets:   []string{"other", "manual"},
+				HookOwner: cfg.Plans["daily"].HookOwner,
 			}
+			runtime := &crashRuntime{engine: fake, t: t, dir: cfg.StateDir, failAt: tc.point}
 
-			cfg.StateDir = t.TempDir()
-			engine := &crashRuntime{t: t, dir: cfg.StateDir, failAt: tc.point, running: true}
+			runtime.interrupt(cfg)
+			runtime.recoverTwice()
 
-			engine.interrupt(cfg)
-
-			engine.recoverTwice()
-
-			if !engine.running || !slices.Equal(engine.calls, tc.want) {
-				t.Errorf("running=%v, requests %v, want running with requests %v", engine.running, engine.calls, tc.want)
+			if got := fake.states[testID("other")].Status; got != "running" || !slices.Equal(runtime.calls, tc.want) {
+				t.Errorf("state=%s, requests %v, want running with requests %v", got, runtime.calls, tc.want)
 			}
 		})
 	}

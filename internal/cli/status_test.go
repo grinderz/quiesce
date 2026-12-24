@@ -54,6 +54,19 @@ func TestStatusIdle(t *testing.T) {
 	}
 }
 
+func resumingRun(id, plan, name string) *journal.Run {
+	return &journal.Run{
+		Version: journal.Version, RunID: id, Plan: plan, Phase: journal.Resuming, StartedAt: time.Now().UTC(),
+		Owner:      &journal.Owner{ContainerID: strings.Repeat("a", 64), StartedAt: time.Now().UTC()},
+		TicketHash: strings.Repeat("b", 64),
+		Targets: []journal.Target{{
+			Name: name, ContainerID: strings.Repeat("c", 64), ContainerName: name,
+			Before: "running", Step: journal.Starting, Ready: "running",
+			ReadyTimeout: time.Minute, StopTimeout: time.Minute, ExitCodes: []int{0},
+		}},
+	}
+}
+
 func TestStatusDuringRun(t *testing.T) {
 	t.Parallel()
 
@@ -69,14 +82,11 @@ func TestStatusDuringRun(t *testing.T) {
 		}
 	})
 
-	run := &journal.Run{
-		Version: journal.Version, RunID: "test", Plan: "demo", Phase: journal.Resuming, Error: "not ready",
-		StartedAt: time.Now().UTC().Add(time.Hour), // Exercise backwards clock adjustments.
-		Targets: []journal.Target{{
-			Name: "app", ContainerID: "private-id", Before: "running", Step: journal.Stopped,
-			Ready: "running", ReadyTimeout: time.Minute, StopTimeout: time.Minute, ExitCodes: []int{0},
-		}},
-	}
+	run := resumingRun("test", "demo", "app")
+	run.StartedAt = run.StartedAt.Add(time.Hour) // Exercise backwards clock adjustments.
+	run.Targets[0].Step = journal.Stopped
+	run.Error = "not ready"
+
 	if err := store.Save(run); err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +104,7 @@ plans: {changed: {targets: [other]}}
 	}
 
 	got := statusOutput(t, "", "", "--state-dir", dir)
-	if strings.Contains(got, "private-id") || strings.Join(strings.Fields(got), " ") !=
+	if strings.Contains(got, run.Targets[0].ContainerID) || strings.Join(strings.Fields(got), " ") !=
 		"Phase resuming Run ID test Plan demo Elapsed 0s Pending app Error not ready" {
 		t.Errorf("active text = %q", got)
 	}
@@ -111,7 +121,7 @@ plans: {changed: {targets: [other]}}
 		t.Errorf("no pending targets, got %q", got)
 	}
 
-	run.Warning = "app changed during the backup"
+	run.Targets[0].Finding = journal.Changed
 	if err := store.Save(run); err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +133,36 @@ plans: {changed: {targets: [other]}}
 	const warning = "Warning  app changed during the backup"
 	if got := statusOutput(t, "", "", "--state-dir", dir); !strings.Contains(got, warning) {
 		t.Errorf("missing text warning, got %q", got)
+	}
+}
+
+func TestStatusRejectsPreviousJournal(t *testing.T) {
+	t.Parallel()
+
+	// A 0.1.0 run may still own the reservation. Never report idle or
+	// offer manual recovery in a version that cannot resume it.
+	const previous = `{
+		"version":1,"run_id":"old","plan":"daily","phase":"backing_up","started_at":"2026-01-02T03:04:05Z",
+		"owner":{"container_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"started_at":"2026-01-01T04:05:06Z"},
+		"ticket_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"targets":[{"name":"db","container_name":"db","before":"running","step":"stopped",
+			"container_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+			"ready":"running","ready_timeout":60000000000,"stop_timeout":60000000000,"exit_codes":[0],"exit_code":0}]
+	}`
+
+	const (
+		want      = "unsupported version 1, finish recovery with the original daemon"
+		verifying = `"phase":"verifying","warning":"db changed during the backup"`
+	)
+
+	dir := t.TempDir()
+	for _, record := range []string{previous, strings.Replace(previous, `"phase":"backing_up"`, verifying, 1)} {
+		if err := os.WriteFile(filepath.Join(dir, "active.json"), []byte(record), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		statusOutput(t, "", want, "--state-dir", dir, "--json")
 	}
 }
 

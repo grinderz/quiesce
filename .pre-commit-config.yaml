@@ -40,4 +40,4 @@ repos:
     rev: 45.44.5
     hooks:
       - id: renovate-config-validator
-        args: [--strict]
+        args: [--strict, --no-global]

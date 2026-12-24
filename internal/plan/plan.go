@@ -105,7 +105,13 @@ func Build(ctx context.Context, cfg *config.Config, name string, resolver Resolv
 		}
 
 		if prev, exists := identities[container.ID]; exists {
-			return Preview{}, fmt.Errorf("%w: targets %q and %q share container %q", ErrUnsafe, prev, id, container.Name)
+			return Preview{}, fmt.Errorf(
+				"%w: targets %q and %q share container %q",
+				ErrUnsafe,
+				prev,
+				id,
+				container.Name,
+			)
 		}
 
 		identities[container.ID] = id
