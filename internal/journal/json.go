@@ -2,10 +2,12 @@ package journal
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // Use nanoseconds for timeouts and preserve nil dependency lists.
@@ -36,11 +38,21 @@ func diagnoseRunError(record io.Reader, err error) error {
 		return err
 	}
 
-	var header struct {
-		Version int `json:"version"`
+	var fields map[string]jsontext.Value
+	if jsonv2.UnmarshalRead(record, &fields) != nil {
+		return err
 	}
-	if jsonv2.UnmarshalRead(record, &header) == nil && header.Version > 0 && header.Version != Version {
-		return unsupportedVersion(header.Version)
+
+	// A case variant alongside "version" makes upgrade advice ambiguous.
+	for name := range fields {
+		if name != "version" && strings.EqualFold(name, "version") {
+			return err
+		}
+	}
+
+	var version int
+	if jsonv2.Unmarshal(fields["version"], &version) == nil && version > 0 && version != Version {
+		return unsupportedVersion(version)
 	}
 
 	return err

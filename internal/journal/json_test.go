@@ -58,6 +58,10 @@ func TestUnknownFieldDiagnosis(t *testing.T) {
 	dir := t.TempDir()
 	for _, text := range []string{
 		`{"version":2,"warning":"unexpected"}`,
+		`{"version":1,"Version":2}`,
+		`{"VERSION":2,"version":1}`,
+		`{"version":1,"Vers\u0069on":null}`,
+		`{"warning":"old","Version":1}`,
 		`{"warning":"unexpected","version":1,"vers\u0069on":2}`,
 		`{"warning":"unexpected","version":1`,
 	} {
