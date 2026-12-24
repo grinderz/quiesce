@@ -45,7 +45,9 @@ func checkJournalPermissions(t *testing.T, dir string) {
 	t.Helper()
 
 	store := lockStore(t, dir)
-	if err := store.Save(sampleRun()); err != nil {
+
+	run := frozenRun()
+	if err := store.Save(run); err != nil {
 		t.Fatal(err)
 	}
 
@@ -64,7 +66,7 @@ func checkJournalPermissions(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 
-	if err := next.Complete("one", "warning"); err != nil {
+	if err := next.Complete(run.TicketHash, "warning"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -72,7 +74,7 @@ func checkJournalPermissions(t *testing.T, dir string) {
 		t.Fatalf("receipt permissions: %v, %v", info, err)
 	}
 
-	if done, warning, err := next.Completed("one"); err != nil || !done || warning != "warning" {
+	if done, warning, err := next.Completed(run.TicketHash); err != nil || !done || warning != "warning" {
 		t.Fatalf("receipt unavailable: %t, %q, %v", done, warning, err)
 	}
 }

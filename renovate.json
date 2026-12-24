@@ -6,7 +6,6 @@
   ],
   "extends": [
     "config:recommended",
-    "helpers:pinGitHubActionDigests",
     ":semanticCommitTypeAll(chore)"
   ],
   "timezone": "Europe/Istanbul",
@@ -51,6 +50,15 @@
       "enabled": false
     }
   ],
+  "customDatasources": {
+    "shellcheck-release": {
+      "defaultRegistryUrlTemplate": "https://api.github.com/repos/koalaman/shellcheck/releases?per_page=10",
+      "transformTemplates": [
+        "[$[draft = false and prerelease = false and $contains(tag_name, /^v[0-9]+[.][0-9]+[.][0-9]+$/)].($v := $substringAfter(tag_name, 'v'); {'version': $v, 'releaseTimestamp': published_at, 'hash': assets[name = ('shellcheck-v' & $v & '.linux.x86_64.tar.xz')].digest})]",
+        "{'sourceUrl': 'https://github.com/koalaman/shellcheck', 'releases': [$[$type(hash) = 'string'][$contains(hash, /^sha256:[0-9a-f]{64}$/)].{'version': version, 'releaseTimestamp': releaseTimestamp, 'digest': $substringAfter(hash, 'sha256:')}]}"
+      ]
+    }
+  },
   "customManagers": [
     {
       "customType": "regex",
@@ -92,16 +100,16 @@
     },
     {
       "customType": "regex",
-      "description": "shellcheck release installed by the CI lint job. Update SHELLCHECK_SHA256 in the same pull request.",
+      "description": "Update the CI ShellCheck version and its Linux x86_64 archive checksum together",
       "managerFilePatterns": [
         "/^\\.github/workflows/ci\\.yml$/"
       ],
       "matchStrings": [
-        "SHELLCHECK_VERSION: (?<currentValue>\\S+)"
+        "SHELLCHECK_VERSION: (?<currentValue>\\d+\\.\\d+\\.\\d+)\\r?\\n[ \\t]+SHELLCHECK_SHA256: (?<currentDigest>[0-9a-f]{64})"
       ],
       "depNameTemplate": "koalaman/shellcheck",
-      "datasourceTemplate": "github-releases",
-      "extractVersionTemplate": "^v(?<version>.+)$"
+      "datasourceTemplate": "custom.shellcheck-release",
+      "versioningTemplate": "semver"
     }
   ]
 }

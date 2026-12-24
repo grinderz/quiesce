@@ -58,7 +58,8 @@ func newRecover(path *string) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&id, "run-id", "", "active run ID from status")
-	cmd.Flags().BoolVar(&confirmed, "confirm-backup-ended", false, "confirm no backup process can still read these data")
+	cmd.Flags().
+		BoolVar(&confirmed, "confirm-backup-ended", false, "confirm no backup process can still read these data")
 	cmd.Flags().StringVar(&override.SettledAt, "confirm-actions-settled", "",
 		"confirm all outstanding Docker requests have finished for the action reference from status")
 	cmd.Flags().StringSliceVar(&override.Release, "release", nil,

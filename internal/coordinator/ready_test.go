@@ -37,10 +37,10 @@ func TestPrerequisiteLostDuringResume(t *testing.T) {
 func checkPrerequisiteLoss(t *testing.T, change func(*plan.Snapshot)) {
 	t.Helper()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
-	database := fake.states["id-db"]
+	begin(t, cfg, fake)
+	database := fake.states[testID("db")]
 	fake.onStart = func(id string) error {
-		if id == "id-other" {
+		if id == testID("other") {
 			change(database)
 		}
 
@@ -48,7 +48,7 @@ func checkPrerequisiteLoss(t *testing.T, change func(*plan.Snapshot)) {
 	}
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if err := manager.Finish(t.Context(), cfg.StateDir, id); err == nil {
+	if err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket); err == nil {
 		t.Fatal("started dependent with a failed prerequisite")
 	}
 
@@ -65,13 +65,13 @@ func checkPrerequisiteLoss(t *testing.T, change func(*plan.Snapshot)) {
 		}
 	}
 
-	database.ID, database.Status, database.Health = "id-db", "running", "healthy"
+	database.ID, database.Status, database.Health = testID("db"), "running", "healthy"
 
 	if err := manager.Recover(t.Context(), cfg.StateDir); err != nil {
 		t.Fatal(err)
 	}
 
-	want := []string{"start id-db", "start id-other", "start id-web"}
+	want := []string{"start " + testID("db"), "start " + testID("other"), "start " + testID("web")}
 	if !slices.Equal(fake.actions[3:], want) {
 		t.Errorf("unexpected restarts: %v", fake.actions)
 	}
@@ -105,7 +105,7 @@ func checkIndependentLoss(t *testing.T, change func(*plan.Snapshot)) {
 	spec.Ready = "healthy"
 	cfg.Targets["other"] = spec
 	manager := coordinator.Coordinator{Runtime: fake}
-	other := fake.states["id-other"]
+	other := fake.states[testID("other")]
 	original := *other
 
 	if _, err := manager.Begin(t.Context(), cfg, "daily", "ticket"); err != nil {
@@ -113,7 +113,7 @@ func checkIndependentLoss(t *testing.T, change func(*plan.Snapshot)) {
 	}
 
 	fake.onStart = func(id string) error {
-		if id == "id-web" {
+		if id == testID("web") {
 			if readRun(t, cfg.StateDir).Targets[2].Step != journal.Ready {
 				t.Fatal("expected the independent target to be ready first")
 			}
@@ -154,20 +154,20 @@ func checkIndependentLoss(t *testing.T, change func(*plan.Snapshot)) {
 func TestTransientErrorBeforeCompletion(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
-	other := fake.states["id-other"]
+	begin(t, cfg, fake)
+	other := fake.states[testID("other")]
 
 	// Only the final check inspects other after web has started.
 	fake.onStart = func(id string) error {
-		if id == "id-web" {
-			delete(fake.states, "id-other")
+		if id == testID("web") {
+			delete(fake.states, testID("other"))
 		}
 
 		return nil
 	}
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if err := manager.Finish(t.Context(), cfg.StateDir, id); !errors.Is(err, errUnavailable) {
+	if err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket); !errors.Is(err, errUnavailable) {
 		t.Fatalf("final check with Docker unavailable = %v", err)
 	}
 
@@ -176,14 +176,14 @@ func TestTransientErrorBeforeCompletion(t *testing.T) {
 		t.Fatalf("transient error recorded as a lost service: %+v", run)
 	}
 
-	fake.states["id-other"] = other
+	fake.states[testID("other")] = other
 	fake.onStart = nil
 
 	if err := manager.Recover(t.Context(), cfg.StateDir); err != nil {
 		t.Fatal(err)
 	}
 
-	if starts := countActions(fake.actions, "start id-other"); starts != 1 {
+	if starts := countActions(fake.actions, "start "+testID("other")); starts != 1 {
 		t.Errorf("a transient error caused another start: %v", fake.actions)
 	}
 
@@ -210,15 +210,15 @@ func (e *slowEngine) Inspect(ctx context.Context, id string) (plan.Snapshot, err
 func TestReadTimeoutIsNotReadinessTimeout(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
-	probe := &slowEngine{engine: fake, id: "id-db"}
+	begin(t, cfg, fake)
+	probe := &slowEngine{engine: fake, id: testID("db")}
 
 	fake.onStart = func(id string) error {
-		probe.armed = probe.armed || id == "id-db"
+		probe.armed = probe.armed || id == testID("db")
 		return nil
 	}
 
-	if err := (coordinator.Coordinator{Runtime: probe}).Finish(t.Context(), cfg.StateDir, id); err == nil {
+	if err := (coordinator.Coordinator{Runtime: probe}).End(t.Context(), cfg.StateDir, "daily", testTicket); err == nil {
 		t.Fatal("recovery succeeded without reading the database")
 	}
 
@@ -265,11 +265,11 @@ func TestExitBeforeReadyCanRetry(t *testing.T) {
 func checkExitBeforeReady(t *testing.T, reply error) {
 	t.Helper()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
-	database := fake.states["id-db"]
+	begin(t, cfg, fake)
+	database := fake.states[testID("db")]
 	database.Health = "starting"
 	fake.onStart = func(id string) error {
-		if id == "id-db" {
+		if id == testID("db") {
 			return reply
 		}
 
@@ -277,7 +277,7 @@ func checkExitBeforeReady(t *testing.T, reply error) {
 	}
 
 	probe := observedEngine{fake, func(id string, state plan.Snapshot) {
-		if id == "id-db" && state.Status == "running" {
+		if id == testID("db") && state.Status == "running" {
 			if step := readRun(t, cfg.StateDir).Targets[0].Step; step != journal.Started {
 				t.Fatalf("start acknowledgement not durable before readiness: %s", step)
 			}
@@ -286,7 +286,7 @@ func checkExitBeforeReady(t *testing.T, reply error) {
 		}
 	}}
 
-	if err := (coordinator.Coordinator{Runtime: probe}).Finish(t.Context(), cfg.StateDir, id); err == nil {
+	if err := (coordinator.Coordinator{Runtime: probe}).End(t.Context(), cfg.StateDir, "daily", testTicket); err == nil {
 		t.Fatal("accepted database exit during readiness")
 	}
 
@@ -296,7 +296,7 @@ func checkExitBeforeReady(t *testing.T, reply error) {
 	}
 
 	// A confirmed start no longer needs proof about a past request.
-	fake.unsettled = "id-db"
+	fake.unsettled = testID("db")
 	fake.onStart = nil
 	database.Health = "healthy"
 
@@ -304,7 +304,10 @@ func checkExitBeforeReady(t *testing.T, reply error) {
 		t.Fatal(err)
 	}
 
-	want := []string{"start id-db", "start id-other", "start id-db", "start id-web"}
+	want := []string{
+		"start " + testID("db"), "start " + testID("other"),
+		"start " + testID("db"), "start " + testID("web"),
+	}
 	if !slices.Equal(fake.actions[3:], want) {
 		t.Errorf("unexpected recovery %v", fake.actions)
 	}
@@ -334,7 +337,7 @@ func checkRecoveredIntent(t *testing.T, intent, settled string) {
 	manager := coordinator.Coordinator{Runtime: fake}
 
 	interrupt := func(id string) error {
-		if id == "id-db" {
+		if id == testID("db") {
 			fake.unsettled = id
 			return errUnavailable
 		}
@@ -345,14 +348,14 @@ func checkRecoveredIntent(t *testing.T, intent, settled string) {
 	if intent == journal.Stopping {
 		fake.onStop = interrupt
 
-		if _, err := manager.Prepare(t.Context(), cfg, "daily", coordinator.Command); !errors.Is(err, errUnavailable) {
+		if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); !errors.Is(err, errUnavailable) {
 			t.Fatalf("preparation error: %v", err)
 		}
 	} else {
-		id := prepare(t, cfg, fake, coordinator.Command)
+		begin(t, cfg, fake)
 		fake.onStart = interrupt
 
-		if err := manager.Finish(t.Context(), cfg.StateDir, id); !errors.Is(err, errUnavailable) {
+		if err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket); !errors.Is(err, errUnavailable) {
 			t.Fatalf("resume error: %v", err)
 		}
 	}
@@ -364,7 +367,7 @@ func checkRecoveredIntent(t *testing.T, intent, settled string) {
 	fake.unsettled, fake.onStart = "", nil
 	observed := false
 	probe := observedEngine{fake, func(id string, _ plan.Snapshot) {
-		if id == "id-db" && !observed {
+		if id == testID("db") && !observed {
 			observed = true
 
 			if got := readRun(t, cfg.StateDir).Targets[0].Step; got != settled {
@@ -410,10 +413,10 @@ func blockCheckpoint(t *testing.T, dir string) func() {
 func TestStartCheckpointFailureStopsRecovery(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
+	begin(t, cfg, fake)
 
 	fake.onStart = func(id string) error {
-		if id == "id-db" {
+		if id == testID("db") {
 			// Simulate a broken journal destination after the engine accepted
 			// the first start. No further changes may be dispatched.
 			t.Cleanup(blockCheckpoint(t, cfg.StateDir))
@@ -422,8 +425,8 @@ func TestStartCheckpointFailureStopsRecovery(t *testing.T) {
 		return nil
 	}
 
-	err := (coordinator.Coordinator{Runtime: fake}).Finish(t.Context(), cfg.StateDir, id)
-	if err == nil || !slices.Equal(fake.actions[3:], []string{"start id-db"}) {
+	err := (coordinator.Coordinator{Runtime: fake}).End(t.Context(), cfg.StateDir, "daily", testTicket)
+	if err == nil || !slices.Equal(fake.actions[3:], []string{"start " + testID("db")}) {
 		t.Fatalf("recovery continued after a failed checkpoint: %v, %v", err, fake.actions)
 	}
 }
@@ -431,7 +434,7 @@ func TestStartCheckpointFailureStopsRecovery(t *testing.T) {
 func TestCancelledBeforeStartKeepsRetryableStep(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
+	begin(t, cfg, fake)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -439,14 +442,15 @@ func TestCancelledBeforeStartKeepsRetryableStep(t *testing.T) {
 	// The first inspection belongs to the consistency check before resume.
 	inspections := 0
 	probe := observedEngine{fake, func(id string, _ plan.Snapshot) {
-		if id == "id-db" {
+		if id == testID("db") {
 			if inspections++; inspections == 2 {
 				cancel()
 			}
 		}
 	}}
 
-	if err := (coordinator.Coordinator{Runtime: probe}).Finish(ctx, cfg.StateDir, id); !errors.Is(err, context.Canceled) {
+	manager := coordinator.Coordinator{Runtime: probe}
+	if err := manager.End(ctx, cfg.StateDir, "daily", testTicket); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
 
@@ -460,7 +464,7 @@ func TestCancelledBeforeStartKeepsRetryableStep(t *testing.T) {
 		t.Fatalf("undispatched start became ambiguous: %s, %v", step, fake.actions)
 	}
 
-	fake.unsettled = "id-db"
+	fake.unsettled = testID("db")
 	if err := (coordinator.Coordinator{Runtime: fake}).Recover(t.Context(), cfg.StateDir); err != nil {
 		t.Fatal(err)
 	}

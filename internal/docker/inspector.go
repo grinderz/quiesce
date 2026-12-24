@@ -167,7 +167,13 @@ func selectID(items []container.Summary, selector config.Selector) (string, erro
 
 	if count != 1 {
 		if compose := selector.Compose; compose != nil {
-			return "", fmt.Errorf("%w for Compose %s/%s, found %d", ErrSelector, compose.Project, compose.Service, count)
+			return "", fmt.Errorf(
+				"%w for Compose %s/%s, found %d",
+				ErrSelector,
+				compose.Project,
+				compose.Service,
+				count,
+			)
 		}
 
 		return "", fmt.Errorf("%w named %q, found %d", ErrSelector, *selector.Container, count)

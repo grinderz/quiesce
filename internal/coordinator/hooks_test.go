@@ -18,6 +18,11 @@ func TestTicketRecovery(t *testing.T) {
 
 	const secret = "private-client-ticket"
 
+	_, err := manager.Begin(t.Context(), cfg, "daily", "")
+	if !errors.Is(err, coordinator.ErrTicket) || len(fake.actions) != 0 {
+		t.Fatalf("empty ticket: %v, actions %v", err, fake.actions)
+	}
+
 	if _, err := manager.Begin(t.Context(), cfg, "daily", secret); err != nil {
 		t.Fatal(err)
 	}
@@ -27,8 +32,12 @@ func TestTicketRecovery(t *testing.T) {
 		t.Fatal("ticket was not protected")
 	}
 
-	owner := fake.states["id-backup"]
-	delete(fake.states, "id-backup")
+	if err := manager.End(t.Context(), cfg.StateDir, "daily", ""); !errors.Is(err, coordinator.ErrTicket) {
+		t.Fatalf("empty end ticket: %v", err)
+	}
+
+	owner := fake.states[testID("backup")]
+	delete(fake.states, testID("backup"))
 
 	if err := manager.Recover(t.Context(), cfg.StateDir); !errors.Is(err, coordinator.ErrUnconfirmed) {
 		t.Fatal(err)
@@ -38,7 +47,7 @@ func TestTicketRecovery(t *testing.T) {
 		t.Fatal("missing failure diagnostic")
 	}
 
-	fake.states["id-backup"] = owner
+	fake.states[testID("backup")] = owner
 
 	if err := manager.Recover(t.Context(), cfg.StateDir); !errors.Is(err, coordinator.ErrUnconfirmed) {
 		t.Fatal(err)
@@ -92,7 +101,7 @@ func TestOwnerStartTime(t *testing.T) {
 		"2026-01-01T00:00:00,1Z", "2026-01-01T00:00:00.0000000011Z",
 	} {
 		cfg, fake := scenario(t)
-		fake.states["id-backup"].StartedAt = invalid
+		fake.states[testID("backup")].StartedAt = invalid
 		manager := coordinator.Coordinator{Runtime: fake}
 
 		if _, err := manager.Begin(t.Context(), cfg, "daily", "secret"); err == nil || len(fake.actions) != 0 {
@@ -101,9 +110,9 @@ func TestOwnerStartTime(t *testing.T) {
 	}
 
 	cfg, fake := scenario(t)
-	prepare(t, cfg, fake, coordinator.Hooks)
+	begin(t, cfg, fake)
 	manager := coordinator.Coordinator{Runtime: fake}
-	owner := fake.states["id-backup"]
+	owner := fake.states[testID("backup")]
 
 	// Go accepts -24:00 as an offset, making the same clock reading look
 	// a day later. Only a valid, later instant proves an owner restart.
@@ -130,7 +139,7 @@ func TestOwnerStartTime(t *testing.T) {
 func verifyNoSecret(t *testing.T, dir, secret string) {
 	t.Helper()
 
-	for _, name := range []string{"active.json", "last-end.json"} {
+	for _, name := range []string{"active.json", "last-end-v2.json"} {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil || strings.Contains(string(data), secret) || strings.Contains(string(data), "new-secret") {
 			t.Fatalf("ticket disclosed in %s or read failed: %v", name, err)
@@ -153,14 +162,14 @@ func verifySettlement(t *testing.T, step string) {
 	t.Helper()
 	cfg, fake := scenario(t)
 	manager := coordinator.Coordinator{Runtime: fake}
-	id := prepare(t, cfg, fake, coordinator.Hooks)
+	id := begin(t, cfg, fake)
 	run := readRun(t, cfg.StateDir)
 	run.Phase = journal.Resuming
 	run.Targets[0].Step = step
 
-	fake.unsettled = "id-db"
+	fake.unsettled = testID("db")
 	if step == journal.Stopping {
-		fake.states["id-db"].Status = "running"
+		fake.states[testID("db")].Status = "running"
 	}
 
 	store, err := journal.Lock(cfg.StateDir)
@@ -172,7 +181,8 @@ func verifySettlement(t *testing.T, step string) {
 		t.Fatal(err)
 	}
 
-	if err := manager.Finish(t.Context(), cfg.StateDir, id); !errors.Is(err, errUnavailable) {
+	confirmation := coordinator.Override{Observed: run}
+	if err := manager.FinishWith(t.Context(), cfg.StateDir, id, confirmation); !errors.Is(err, errUnavailable) {
 		t.Fatalf("ordinary recovery ignored uncertainty: %v", err)
 	}
 
@@ -189,7 +199,7 @@ func verifySettlement(t *testing.T, step string) {
 
 	idle(t, cfg.StateDir)
 
-	if fake.states["id-web"].Status != "running" || fake.states["id-manual"].Status != "exited" {
+	if fake.states[testID("web")].Status != "running" || fake.states[testID("manual")].Status != "exited" {
 		t.Fatal("wrong manual recovery")
 	}
 }

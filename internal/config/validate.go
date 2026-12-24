@@ -23,31 +23,16 @@ func invalid(format string, args ...any) error {
 // Validate checks a configured restart policy.
 func (policy Policy) Validate() error {
 	// Docker stop timeouts use whole seconds.
-	const minTimeout = time.Second
-
-	switch {
-	case policy.StopTimeout < minTimeout:
-		return invalid("stop_timeout must be at least 1s")
-	case policy.ReadyTimeout < minTimeout:
-		return invalid("ready_timeout must be at least 1s")
-	}
-
-	return policy.ValidateRecorded()
-}
-
-// ValidateRecorded checks a journaled policy. Earlier versions accepted any
-// positive timeout, and an interrupted run must stay recoverable after an upgrade.
-func (policy Policy) ValidateRecorded() error {
 	const (
 		killed      = 137
 		maxExitCode = 255
 	)
 
 	switch {
-	case policy.StopTimeout <= 0:
-		return invalid("stop_timeout must be positive")
-	case policy.ReadyTimeout <= 0:
-		return invalid("ready_timeout must be positive")
+	case policy.StopTimeout < time.Second:
+		return invalid("stop_timeout must be at least 1s")
+	case policy.ReadyTimeout < time.Second:
+		return invalid("ready_timeout must be at least 1s")
 	case policy.Ready != "running" && policy.Ready != "healthy":
 		return invalid("ready must be running or healthy")
 	case len(policy.ExitCodes) == 0:

@@ -39,13 +39,9 @@ type Coordinator struct {
 	Runtime Runtime
 }
 
-type Mode string
-
 const (
-	Command Mode = "command"
-	Hooks   Mode = "hooks"
-	running      = "running"
-	exited       = "exited"
+	running = "running"
+	exited  = "exited"
 )
 
 var (
@@ -61,23 +57,8 @@ var (
 	errRelease      = errors.New("only targets that were running can be released")
 	errUnsettled    = errors.New("unresolved Docker request, verify before using --confirm-actions-settled")
 	errState        = errors.New("unexpected container state")
-	errMode         = errors.New("invalid backup mode or missing hook owner")
+	errOwner        = errors.New("missing hook owner")
 )
-
-// Prepare reserves the whole state directory. A successful return is the
-// first point at which the caller may allow its backup to start.
-func (c Coordinator) Prepare(ctx context.Context, cfg *config.Config, name string, mode Mode) (string, error) {
-	return c.prepare(ctx, cfg, name, mode, "")
-}
-
-// Begin binds the private capability to the plan before the first stop.
-func (c Coordinator) Begin(ctx context.Context, cfg *config.Config, name, ticket string) (string, error) {
-	if ticket == "" {
-		return "", ErrTicket
-	}
-
-	return c.prepare(ctx, cfg, name, Hooks, fingerprint(name, ticket))
-}
 
 // Override records what an operator confirmed independently of Docker.
 type Override struct {
@@ -92,13 +73,8 @@ type Override struct {
 	Release []string
 }
 
-// Finish is the explicit assertion that a particular backup has ended.
-// A stale completion request must never release a different reservation.
-func (c Coordinator) Finish(ctx context.Context, dir, id string) error {
-	return c.FinishWith(ctx, dir, id, Override{})
-}
-
-// FinishWith also applies operator overrides to the matching run.
+// FinishWith applies an operator's confirmation and optional overrides to
+// the matching run. A stale request must never release a new reservation.
 func (c Coordinator) FinishWith(ctx context.Context, dir, id string, override Override) error {
 	if id == "" {
 		return ErrRunID
@@ -127,9 +103,15 @@ func fingerprint(name, ticket string) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func (c Coordinator) prepare(
-	ctx context.Context, cfg *config.Config, name string, mode Mode, key string,
-) (string, error) {
+// Begin reserves the state directory and binds the ticket to the plan
+// before the first stop. Only a successful return permits the backup.
+func (c Coordinator) Begin(ctx context.Context, cfg *config.Config, name, ticket string) (string, error) {
+	if ticket == "" {
+		return "", ErrTicket
+	}
+
+	key := fingerprint(name, ticket)
+
 	var id string
 
 	err := withLock(cfg.StateDir, journal.Lock, func(store *journal.Store) error {
@@ -142,23 +124,19 @@ func (c Coordinator) prepare(
 			return err
 		}
 
-		if key != "" {
-			done, _, err := store.Completed(key)
-			if err != nil {
-				return err
-			}
-
-			if done {
-				return ErrTicket
-			}
-		}
-
-		run, err := c.freeze(ctx, cfg, name, mode)
+		done, _, err := store.Completed(key)
 		if err != nil {
 			return err
 		}
 
-		run.TicketHash = key
+		if done {
+			return ErrTicket
+		}
+
+		run, err := c.freeze(ctx, cfg, name, key)
+		if err != nil {
+			return err
+		}
 
 		id = run.RunID
 		if err := store.Save(run); err != nil {
@@ -292,19 +270,21 @@ func (tx transaction) endBackup(ctx context.Context, proof confirmation) error {
 		return err
 	}
 
-	if tx.run.Phase == journal.BackingUp {
-		// A matching end remains valid after its client disconnects. Save
-		// it before consulting the context so a live owner cannot block
-		// recovery and an unstarted check cannot look interrupted.
+	confirmed := tx.run.Phase == journal.BackingUp
+	if confirmed {
 		tx.run.Phase = journal.BackupEnded
 		tx.run.Error = ""
-
-		if err := tx.store.Save(tx.run); err != nil {
-			return err
-		}
 	}
 
 	if tx.run.Phase == journal.BackupEnded || tx.run.Phase == journal.Verifying {
+		// Commit a new end or manual release before checking cancellation
+		// or inspecting any target. A retry can add a release in either phase.
+		if confirmed || len(proof.override.Release) > 0 {
+			if err := tx.store.Save(tx.run); err != nil {
+				return err
+			}
+		}
+
 		return tx.verifyBackup(ctx)
 	}
 
@@ -332,41 +312,32 @@ func (tx transaction) verifyBackup(ctx context.Context) error {
 		return err
 	}
 
-	// A temporary change may have vanished before the previous worker
-	// could save it. Prefer concrete findings after merging.
-	if interrupted && tx.run.Warning == "" {
-		tx.run.Warning = "backup verification was interrupted"
-	}
+	// The next checkpoint enters resuming. Until then the durable
+	// verifying phase already records the possibility of a missed change.
+	tx.run.VerificationInterrupted = interrupted
 
 	return nil
 }
 
-func (c Coordinator) freeze(ctx context.Context, cfg *config.Config, name string, mode Mode) (*journal.Run, error) {
-	if mode != Command && mode != Hooks {
-		return nil, errMode
-	}
-
+func (c Coordinator) freeze(ctx context.Context, cfg *config.Config, name, key string) (*journal.Run, error) {
 	preview, err := plan.Build(ctx, cfg, name, c.Runtime)
 	if err != nil {
 		return nil, err
 	}
 
+	if preview.HookOwner == nil {
+		return nil, errOwner
+	}
+
+	born := plan.StartTime(preview.HookOwner.StartedAt)
+	if born.IsZero() {
+		return nil, errOwnerStart
+	}
+
 	run := &journal.Run{
 		Version: journal.Version, RunID: rand.Text(), StartedAt: time.Now().UTC(),
 		Plan: name, Phase: journal.Preparing, Targets: make([]journal.Target, 0, len(preview.Rows)),
-	}
-
-	if mode == Hooks {
-		if preview.HookOwner == nil {
-			return nil, errMode
-		}
-
-		born := plan.StartTime(preview.HookOwner.StartedAt)
-		if born.IsZero() {
-			return nil, errOwnerStart
-		}
-
-		run.Owner = &journal.Owner{ContainerID: preview.HookOwner.ID, StartedAt: born}
+		TicketHash: key, Owner: &journal.Owner{ContainerID: preview.HookOwner.ID, StartedAt: born},
 	}
 
 	for _, row := range preview.Rows {
@@ -389,7 +360,7 @@ func (c Coordinator) freeze(ctx context.Context, cfg *config.Config, name string
 }
 
 // The lock is short-lived across a backup. The durable run remains reserved
-// between calls, including when a process exits without calling Finish.
+// between calls, including when a process exits without calling End.
 func withLock(dir string, lock func(string) (*journal.Store, error), fn func(*journal.Store) error) (err error) {
 	store, err := lock(dir)
 	if err != nil {
@@ -425,10 +396,9 @@ func (tx transaction) inspect(ctx context.Context, id string) (plan.Snapshot, er
 
 // A replacement can claim the original name while the old ID still exists.
 // Starting the renamed container could then create two writers to one volume.
-// Older journals have no name and retain their original ID-only checks.
 func (tx transaction) inspectTarget(ctx context.Context, target *journal.Target) (plan.Snapshot, error) {
 	state, err := tx.inspect(ctx, target.ContainerID)
-	if err == nil && target.ContainerName != "" && state.Name != target.ContainerName {
+	if err == nil && state.Name != target.ContainerName {
 		return plan.Snapshot{}, plan.ErrIdentity
 	}
 
@@ -437,9 +407,6 @@ func (tx transaction) inspectTarget(ctx context.Context, target *journal.Target)
 
 func (tx transaction) ownerEnded(ctx context.Context) (bool, error) {
 	owner := tx.run.Owner
-	if owner == nil {
-		return false, nil
-	}
 
 	state, err := tx.inspect(ctx, owner.ContainerID)
 	if errors.Is(err, plan.ErrGone) {
@@ -489,9 +456,9 @@ func (tx transaction) confirmOwnerEnded(ctx context.Context) error {
 		return nil
 	}
 
-	diagnostic := ErrUnconfirmed.Error()
-	if err == nil && tx.run.Owner != nil {
-		diagnostic = ""
+	diagnostic := ""
+	if err != nil {
+		diagnostic = ErrUnconfirmed.Error()
 	}
 
 	if tx.run.Error == diagnostic {
@@ -506,56 +473,43 @@ func (tx transaction) confirmOwnerEnded(ctx context.Context) error {
 // verifyQuiesced runs before services come back. Any target that ran,
 // disappeared or changed identity could have modified the data being read.
 // The backup has ended, so individual inspection errors become warnings.
-// A repeated pass merges its findings into the warning of earlier passes.
 func (tx transaction) verifyQuiesced(ctx context.Context) error {
-	findings := parseWarnings(tx.run.Warning)
-	tx.run.Warning = findings.text()
-
-	// Only a target left uninspected makes the check incomplete. A caller
-	// that disconnects after the last inspection does not.
-	complete := true
-
-	for _, target := range tx.run.Targets {
-		if ctx.Err() != nil {
-			complete = false
-			break
+	for index := range tx.run.Targets {
+		// A disconnect after the last inspection leaves the check complete.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("verify backup: %w", err)
 		}
 
-		state, err := tx.inspectTarget(ctx, &target)
+		target := &tx.run.Targets[index]
+		state, err := tx.inspectTarget(ctx, target)
 
-		var note string
+		var finding journal.Finding
 
 		switch {
 		case errors.Is(err, plan.ErrGone), errors.Is(err, plan.ErrIdentity):
-			note = changedNote
+			finding = journal.Changed
 		case err != nil && ctx.Err() != nil:
-			complete = false
-			continue
+			return fmt.Errorf("verify backup: %w", ctx.Err())
 		case err != nil:
-			note = unverifiedNote
-		case state.Status != quiescedState(target),
+			finding = journal.Unverified
+		case state.Status != quiescedState(*target),
 			target.ContainerStartedAt != "" && state.StartedAt != target.ContainerStartedAt:
-			note = changedNote
+			finding = journal.Changed
 		default:
 			continue
 		}
 
-		if !findings.add(target.Name, note) {
+		// A temporary rename can disappear before a retry. Persist stronger
+		// evidence before the next inspection, even beyond the display limit.
+		if target.Finding == journal.Changed || target.Finding == finding {
 			continue
 		}
 
-		// A temporary rename can disappear before the next worker retries.
-		// Persist each new finding before another Docker call.
-		if warning := findings.text(); warning != tx.run.Warning {
-			tx.run.Warning = warning
-			if err := tx.store.Save(tx.run); err != nil {
-				return err
-			}
-		}
-	}
+		target.Finding = finding
 
-	if !complete {
-		return fmt.Errorf("verify backup: %w", errors.Join(ctx.Err(), tx.store.Save(tx.run)))
+		if err := tx.store.Save(tx.run); err != nil {
+			return err
+		}
 	}
 
 	return nil

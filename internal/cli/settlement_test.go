@@ -6,7 +6,6 @@ import (
 	"io"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/grinderz/quiesce/internal/cli"
 	"github.com/grinderz/quiesce/internal/coordinator"
@@ -17,13 +16,8 @@ func TestActionReference(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	run := &journal.Run{
-		Version: journal.Version, RunID: "one", Plan: "daily", Phase: journal.Resuming, StartedAt: time.Now(),
-		Attempts: 5, Targets: []journal.Target{{
-			Name: "db", ContainerID: "original", Before: "running", Step: journal.Starting,
-			StopTimeout: time.Minute, ReadyTimeout: time.Minute, Ready: "running", ExitCodes: []int{0},
-		}},
-	}
+	run := resumingRun("one", "daily", "db")
+	run.Attempts = 5
 
 	save := func() {
 		t.Helper()
@@ -60,7 +54,10 @@ func TestActionReference(t *testing.T) {
 
 	save()
 
-	if got := statusOutput(t, "", "", "--state-dir", dir, "--json"); !strings.Contains(got, `"action_ref":"resuming:6"`) {
+	if got := statusOutput(t, "", "", "--state-dir", dir, "--json"); !strings.Contains(
+		got,
+		`"action_ref":"resuming:6"`,
+	) {
 		t.Fatalf("missing new action reference: %s", got)
 	}
 

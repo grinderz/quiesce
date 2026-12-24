@@ -45,7 +45,8 @@ func TestReadOnlyAPI(t *testing.T) {
 			out := httptest.NewRecorder()
 			api.ServeHTTP(out, req)
 
-			if out.Code != tc.want || out.Header().Get("Content-Type") != "application/json" || !json.Valid(out.Body.Bytes()) {
+			if out.Code != tc.want || out.Header().Get("Content-Type") != "application/json" ||
+				!json.Valid(out.Body.Bytes()) {
 				t.Fatalf("got %d %v %q, want %d with JSON", out.Code, out.Header(), out.Body, tc.want)
 			}
 

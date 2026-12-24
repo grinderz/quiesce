@@ -61,22 +61,23 @@ container at a time.
 ### Using a published image
 
 The [GHCR image](https://github.com/grinderz/quiesce/pkgs/container/quiesce)
-targets Linux on amd64 and arm64. Choose a published tag for both the
-daemon and the hook client. The following example uses `0.1.0`.
-To extract the executable for the local platform without starting a
-container, run these commands in a shell with Docker access.
+targets Linux on amd64 and arm64. Set `QUIESCE_VERSION` in your shell to
+a published tag (`X.Y.Z` without a `v` prefix). Use the same tag for the
+daemon and the hook client. The following commands use Docker to extract
+the executable for the local platform without starting a container.
 
 ```sh
+export PATH="$HOME/.local/bin:$PATH"
 (
   set -eu
-  image=ghcr.io/grinderz/quiesce:0.1.0
+  : "${QUIESCE_VERSION:?Choose a published Quiesce tag from GHCR}"
+  image="ghcr.io/grinderz/quiesce:$QUIESCE_VERSION"
   id=$(docker create "$image")
   trap 'docker rm "$id" >/dev/null' EXIT
   mkdir -p "$HOME/.local/bin"
   docker cp "$id:/quiesce" "$HOME/.local/bin/quiesce"
+  "$HOME/.local/bin/quiesce" --version
 )
-export PATH="$HOME/.local/bin:$PATH"
-quiesce --version
 ```
 
 ## Configuration
@@ -152,6 +153,22 @@ daemon out of the plan. Custom hostnames and hidden container metadata
 can prevent self-detection. The daemon checks the plan again at `begin`.
 
 ## Stop and resume a plan
+
+### Upgrading from 0.1.0
+
+This release uses journal format 2. Keep the YAML at `version: 1`.
+
+1. Pause the backup scheduler and wait for all readers and hooks to finish.
+2. With 0.1.0, check the original state mount, confirm `status` reports
+   `idle` and check for outstanding tickets. Resolve any pending run or
+   ticket with 0.1.0, including retries of `end`.
+3. Switch the daemon and client together, keeping the state volume. Check
+   status and complete one backup before resuming the schedule.
+
+The new daemon refuses an older active journal. It leaves the old receipt
+untouched and cannot acknowledge an old ticket. Apply the same idle and
+ticket checks before rollback. See [on-disk state](docs/recovery.md#journal-format)
+for the files that survive a restart.
 
 ### Prepare the daemon and client
 
@@ -263,7 +280,7 @@ A live owner can keep a reservation indefinitely. An owner restart,
 exit or confirmed removal allows recovery. Quiesce uses the IDs and
 dependencies recorded at `begin` even if the YAML has changed. See the
 [recovery rules](docs/recovery.md) for how Quiesce handles uncertain
-Docker requests, journal compatibility and upgrades.
+Docker requests and interrupted verification.
 
 ## Manual recovery
 
@@ -318,18 +335,35 @@ Unresolved requests still require evidence or explicit confirmation.
 
 ## Development
 
-Start with `make help`. Run `make lint.fmt lint` and `make test.repeat`.
-Linting also needs Bash, Git, ShellCheck and `uvx`. For recovery changes,
-use the [failure matrix](docs/failure-matrix.md) to select regression tests.
+Start with `make help`. Linting also needs Bash, Git, ShellCheck and `uvx`.
+For recovery changes, use the [failure matrix](docs/failure-matrix.md)
+to select regression tests.
+
+- `make go.format` runs golines, gofumpt, goimports and gci at `@latest`.
+  The default line length for golines is 120 (`GO_LINE_LENGTH`).
+- `make lint.fmt lint` checks formatting with golangci-lint and runs all
+  linters. `make lint.fix` applies the fixes supported by golangci-lint.
+- `make test.repeat GO_TEST_REPEAT_COUNT=10` repeats shuffled race tests.
+  Set `GO_TEST_TAGS` to a space- or comma-separated list of build tags.
+- `make test.coverage` writes reports under `ARTIFACTS_DIR` (default
+  `artifacts`). Set `GO_TEST_COVERAGE_THRESHOLD` to enforce a minimum
+  percentage. It defaults to 0.
+- `make test.docker`, `make test.docker.repeat` and `make test.docker.coverage`
+  use named Go caches and mount the source tree read-only. Only the
+  coverage target mounts a writable output directory.
 
 `make test.integration` requires Python 3, an isolated local Docker Engine
 at `/var/run/docker.sock` and a local `redis:6.2-alpine` image. It creates
 disposable containers, including two competing for a loopback port.
-The regular test suite runs without Docker.
+The regular test suite runs without Docker. On pull requests and release
+tags, CI runs the recovery tests with the native Linux release binary.
 
-To publish, tag a commit on `main` with a stable `X.Y.Z` version such as
-`0.1.0`. Omit the `v` prefix. The [publish workflow](.github/workflows/release.yml)
-runs [CI](.github/workflows/ci.yml) and publishes one multi-platform GHCR
+To test a release candidate locally on Linux with Docker Buildx, set
+`QUIESCE_VERSION` to the proposed version (`X.Y.Z` without a `v` prefix)
+and run `make test.release VERSION="$QUIESCE_VERSION"`.
+
+To publish, tag the tested commit on `main` with that version. The
+[publish workflow](.github/workflows/release.yml) runs
+[CI](.github/workflows/ci.yml) and publishes one multi-platform GHCR
 image under the exact tag. It skips `latest` and GitHub Releases. If
-publishing fails, check the tag and GHCR before retrying. To check a release
-locally on Linux with Docker Buildx, run `make test.release VERSION=0.1.0`.
+publishing fails, check the tag and GHCR before retrying.

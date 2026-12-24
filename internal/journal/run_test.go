@@ -1,7 +1,7 @@
 package journal
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"reflect"
 	"slices"
 	"strings"
@@ -15,7 +15,7 @@ func frozenRun() *Run {
 	started := time.Now().UTC()
 	target := func(name, prefix string, deps ...string) Target {
 		return Target{
-			Name: name, ContainerID: strings.Repeat(prefix, 8), Requires: deps,
+			Name: name, ContainerName: name, ContainerID: strings.Repeat(prefix, 8), Requires: deps,
 			Before: "running", Step: Pending, Ready: "running",
 			ReadyTimeout: time.Minute, StopTimeout: time.Minute, ExitCodes: []int{0},
 		}
@@ -26,54 +26,34 @@ func frozenRun() *Run {
 
 	return &Run{
 		Version: Version, RunID: "7UMZQ5KPVJV3VN2X4DIT2EFZWO", Plan: "weekly", StartedAt: started, Phase: Preparing,
-		Owner:   &Owner{ContainerID: strings.Repeat("f1b3a19b", 8), StartedAt: started.Add(-time.Hour)},
-		Targets: []Target{target("db", "b603e218"), target("app", "3729a05f", "db"), job},
+		TicketHash: strings.Repeat("cd", 32),
+		Owner:      &Owner{ContainerID: strings.Repeat("f1b3a19b", 8), StartedAt: started.Add(-time.Hour)},
+		Targets:    []Target{target("db", "b603e218"), target("app", "3729a05f", "db"), job},
 	}
 }
 
-func TestStartObservationCompatibility(t *testing.T) {
+func TestStartObservation(t *testing.T) {
 	t.Parallel()
 
 	const stamp = "2026-03-20T13:14:00Z"
-	for _, tc := range []struct {
-		data string
-		want StartObservation
-	}{
-		{`{"step":"starting"}`, StartObservation{}},
-		{`{"step":"starting","start_baseline":"2026-03-20T13:14:00Z"}`, StartObservation{StartBaseline: stamp}},
-		{
-			`{"step":"starting","start_baseline":"2026-03-20T13:14:00Z","start_error_was_empty":true}`,
-			StartObservation{StartBaseline: stamp, StartErrorWasEmpty: new(true)},
-		},
-		{
-			`{"step":"starting","start_baseline":"2026-03-20T13:14:00Z","start_error_was_empty":false}`,
-			StartObservation{StartBaseline: stamp, StartErrorWasEmpty: new(false)},
-		},
-		{
-			`{"step":"starting","start_error_was_empty":false,"start_failure_reported":true}`,
-			StartObservation{StartErrorWasEmpty: new(false), StartFailureReported: true},
-		},
+	for _, want := range []StartObservation{
+		{},
+		{StartBaseline: stamp},
+		{StartBaseline: stamp, StartErrorWasEmpty: true},
+		{StartFailureReported: true},
 	} {
-		var target Target
-		if err := json.Unmarshal([]byte(tc.data), &target); err != nil {
-			t.Fatal(err)
-		}
-
-		if !reflect.DeepEqual(target.StartObservation, tc.want) {
-			t.Errorf("observation from %s = %+v, want %+v", tc.data, target.StartObservation, tc.want)
-		}
-
-		encoded, err := json.Marshal(target)
+		data, err := json.Marshal(want)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		if strings.Contains(string(encoded), `"start_error_was_empty"`) != (tc.want.StartErrorWasEmpty != nil) {
-			t.Errorf("error observation changed on write: %s", encoded)
+		var got StartObservation
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
 		}
 
-		if strings.Contains(string(encoded), `"start_failure_reported"`) != tc.want.StartFailureReported {
-			t.Errorf("start response changed on write: %s", encoded)
+		if got != want {
+			t.Errorf("observation from %s = %+v, want %+v", data, got, want)
 		}
 	}
 }
@@ -101,6 +81,18 @@ func TestRunValidate(t *testing.T) {
 		{"unknown phase", func(r *Run) { r.Phase = "idle" }},
 		{"no targets", func(r *Run) { r.Targets = nil }},
 		{"unnamed target", func(r *Run) { r.Targets[2].Name = "" }},
+		{"missing owner", func(r *Run) { r.Owner = nil }},
+		{"short owner ID", func(r *Run) { r.Owner.ContainerID = "abc" }},
+		{"missing ticket hash", func(r *Run) { r.TicketHash = "" }},
+		{"invalid ticket hash", func(r *Run) { r.TicketHash = strings.Repeat("G", 64) }},
+		{"missing container name", func(r *Run) { r.Targets[0].ContainerName = "" }},
+		{"short container ID", func(r *Run) { r.Targets[0].ContainerID = "abc" }},
+		{"invalid container ID", func(r *Run) { r.Targets[0].ContainerID = strings.Repeat("!", 64) }},
+		{"premature finding", func(r *Run) { r.Targets[0].Finding = Changed }},
+		{"premature interruption", func(r *Run) { r.VerificationInterrupted = true }},
+		{"unknown finding", func(r *Run) { r.Phase, r.Targets[0].Finding = Resuming, "ok" }},
+		{"short stop timeout", func(r *Run) { r.Targets[0].StopTimeout = time.Millisecond }},
+		{"short ready timeout", func(r *Run) { r.Targets[0].ReadyTimeout = time.Millisecond }},
 		{"missing container ID", func(r *Run) { r.Targets[0].ContainerID = "" }},
 		{"duplicate target", func(r *Run) { r.Targets[2].Name = "app" }},
 		{"duplicate ID", func(r *Run) { r.Targets[2].ContainerID = r.Targets[0].ContainerID }},
@@ -147,7 +139,18 @@ func TestRunValidateSteps(t *testing.T) {
 				"running": runningSteps, "created": {Skipped}, "exited": {Skipped}, "paused": nil,
 			} {
 				target.Before = before
-				steps := []string{Pending, Stopping, Stopped, Starting, Started, Ready, Released, Skipped, "", "unknown"}
+				steps := []string{
+					Pending,
+					Stopping,
+					Stopped,
+					Starting,
+					Started,
+					Ready,
+					Released,
+					Skipped,
+					"",
+					"unknown",
+				}
 
 				for _, step := range steps {
 					target.Step = step
@@ -199,23 +202,5 @@ func TestRunValidateExit(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// Earlier versions accepted any positive timeout. Their runs stay recoverable.
-func TestRecordedSubsecondPolicy(t *testing.T) {
-	t.Parallel()
-
-	run := frozenRun()
-	run.Targets[0].ReadyTimeout = 500 * time.Millisecond
-	run.Targets[0].StopTimeout = time.Millisecond
-
-	if err := run.Validate(); err != nil {
-		t.Fatal(err)
-	}
-
-	run.Targets[0].StopTimeout = 0
-	if err := run.Validate(); err == nil {
-		t.Fatal("zero timeout accepted")
 	}
 }

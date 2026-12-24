@@ -19,7 +19,7 @@ func TestEndBeforeVerification(t *testing.T) {
 	cfg, fake := scenario(t)
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if _, err := manager.Begin(t.Context(), cfg, "daily", "secret"); err != nil {
+	if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
@@ -28,12 +28,12 @@ func TestEndBeforeVerification(t *testing.T) {
 
 	// Even a second disconnected end must leave the check unstarted.
 	for range 2 {
-		if err := manager.End(ctx, cfg.StateDir, "daily", "secret"); !errors.Is(err, context.Canceled) {
+		if err := manager.End(ctx, cfg.StateDir, "daily", testTicket); !errors.Is(err, context.Canceled) {
 			t.Fatalf("end after disconnect: %v", err)
 		}
 
 		run := readRun(t, cfg.StateDir)
-		if run.Phase != journal.BackupEnded || run.Warning != "" || len(fake.actions) != 3 {
+		if run.Phase != journal.BackupEnded || run.Warning() != "" || len(fake.actions) != 3 {
 			t.Fatalf("unexpected end state: %+v, actions %v", run, fake.actions)
 		}
 	}
@@ -47,11 +47,11 @@ func TestEndBeforeVerification(t *testing.T) {
 
 	idle(t, cfg.StateDir)
 
-	if err := manager.End(t.Context(), cfg.StateDir, "daily", "secret"); err != nil {
+	if err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
-	if len(fake.actions) != 6 || fake.states["id-web"].Status != "running" {
+	if len(fake.actions) != 6 || fake.states[testID("web")].Status != "running" {
 		t.Fatalf("unexpected recovery actions: %v", fake.actions)
 	}
 }
@@ -59,7 +59,7 @@ func TestEndBeforeVerification(t *testing.T) {
 func TestReleaseBeforeVerification(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
+	id := begin(t, cfg, fake)
 	manager := coordinator.Coordinator{Runtime: fake}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -75,7 +75,7 @@ func TestReleaseBeforeVerification(t *testing.T) {
 
 	idle(t, cfg.StateDir)
 
-	if !slices.Equal(fake.actions[3:], []string{"start id-db", "start id-web"}) {
+	if !slices.Equal(fake.actions[3:], []string{"start " + testID("db"), "start " + testID("web")}) {
 		t.Fatalf("lost release after confirmed end: %v", fake.actions)
 	}
 }
@@ -89,7 +89,7 @@ func TestEndInterruptedBeforeResume(t *testing.T) {
 			cfg, fake := scenario(t)
 
 			manager := coordinator.Coordinator{Runtime: fake}
-			if _, err := manager.Begin(t.Context(), cfg, "daily", "secret"); err != nil {
+			if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); err != nil {
 				t.Fatal(err)
 			}
 
@@ -102,7 +102,7 @@ func TestEndInterruptedBeforeResume(t *testing.T) {
 
 			// A live owner must not block a confirmed end. Detect a change on
 			// the next pass and retain the result for a retry of the lost reply.
-			fake.states["id-manual"].Status = "running"
+			fake.states[testID("manual")].Status = "running"
 
 			var warning *coordinator.InconsistencyError
 			if err := manager.Recover(t.Context(), cfg.StateDir); !errors.As(err, &warning) ||
@@ -112,11 +112,14 @@ func TestEndInterruptedBeforeResume(t *testing.T) {
 
 			idle(t, cfg.StateDir)
 
-			if err := manager.End(t.Context(), cfg.StateDir, "daily", "secret"); !errors.Is(err, coordinator.ErrInconsistent) {
+			if err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket); !errors.Is(
+				err,
+				coordinator.ErrInconsistent,
+			) {
 				t.Fatalf("retry: %v", err)
 			}
 
-			if len(fake.actions) != 6 || fake.states["id-web"].Status != "running" {
+			if len(fake.actions) != 6 || fake.states[testID("web")].Status != "running" {
 				t.Fatalf("unexpected recovery actions: %v", fake.actions)
 			}
 		})
@@ -146,7 +149,7 @@ func interruptVerification(t *testing.T, fake *engine, dir, interrupt string) {
 	}
 
 	manager := coordinator.Coordinator{Runtime: probe}
-	if err := manager.End(ctx, dir, "daily", "secret"); !errors.Is(err, context.Canceled) {
+	if err := manager.End(ctx, dir, "daily", testTicket); !errors.Is(err, context.Canceled) {
 		t.Fatalf("interrupted end: %v", err)
 	}
 }
@@ -154,24 +157,24 @@ func interruptVerification(t *testing.T, fake *engine, dir, interrupt string) {
 func TestInterruptedVerificationKeepsObservedChange(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Hooks)
-	fake.states["id-db"].Name = "old-db"
+	begin(t, cfg, fake)
+	fake.states[testID("db")].Name = "old-db"
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	probe := observedEngine{fake, func(id string, _ plan.Snapshot) {
-		if id == "id-db" {
+		if id == testID("db") {
 			cancel()
 		}
 	}}
 
 	manager := coordinator.Coordinator{Runtime: probe}
-	if err := manager.Finish(ctx, cfg.StateDir, id); !errors.Is(err, context.Canceled) {
+	if err := manager.End(ctx, cfg.StateDir, "daily", testTicket); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 
-	fake.states["id-db"].Name = "db"
+	fake.states[testID("db")].Name = "db"
 
 	var warning *coordinator.InconsistencyError
 	if err := manager.Recover(t.Context(), cfg.StateDir); !errors.As(err, &warning) ||
@@ -189,39 +192,39 @@ func TestVerificationWriteFailure(t *testing.T) {
 	cfg, fake := scenario(t)
 	manager := coordinator.Coordinator{Runtime: fake}
 
-	if _, err := manager.Begin(t.Context(), cfg, "daily", "secret"); err != nil {
+	if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
-	fake.states["id-db"].Name = "renamed"
+	fake.states[testID("db")].Name = "renamed"
 
 	var repair func()
 
 	probe := observedEngine{fake, func(id string, state plan.Snapshot) {
-		if id == "id-db" && state.Name == "renamed" {
+		if id == testID("db") && state.Name == "renamed" {
 			repair = blockCheckpoint(t, cfg.StateDir)
 		}
 	}}
 
 	first := coordinator.Coordinator{Runtime: probe}
 
-	err := first.End(t.Context(), cfg.StateDir, "daily", "secret")
+	err := first.End(t.Context(), cfg.StateDir, "daily", testTicket)
 	if repair == nil || err == nil || errors.Is(err, coordinator.ErrInconsistent) || len(fake.actions) != 3 {
 		t.Fatalf("failed checkpoint acknowledged or started services: %v, %v", err, fake.actions)
 	}
 
 	repair()
 
-	if run := readRun(t, cfg.StateDir); run.Phase != journal.Verifying || run.Warning != "" {
+	if run := readRun(t, cfg.StateDir); run.Phase != journal.Verifying || run.Warning() != "" {
 		t.Fatalf("expected only the verification marker, got %+v", run)
 	}
 
-	fake.states["id-db"].Name = "db"
+	fake.states[testID("db")].Name = "db"
 
 	// The daemon can finish before the client retries with its ticket.
 	for _, result := range []error{
 		manager.Recover(t.Context(), cfg.StateDir),
-		manager.End(t.Context(), cfg.StateDir, "daily", "secret"),
+		manager.End(t.Context(), cfg.StateDir, "daily", testTicket),
 	} {
 		var warning *coordinator.InconsistencyError
 		if !errors.As(result, &warning) || warning.Warning != "backup verification was interrupted" {
@@ -231,7 +234,7 @@ func TestVerificationWriteFailure(t *testing.T) {
 
 	idle(t, cfg.StateDir)
 
-	if len(fake.actions) != 6 || fake.states["id-web"].Status != "running" {
+	if len(fake.actions) != 6 || fake.states[testID("web")].Status != "running" {
 		t.Fatalf("unexpected recovery actions: %v", fake.actions)
 	}
 }
@@ -245,14 +248,14 @@ func TestInterruptedVerificationCleanRetry(t *testing.T) {
 			cfg, fake := scenario(t)
 
 			manager := coordinator.Coordinator{Runtime: fake}
-			if _, err := manager.Begin(t.Context(), cfg, "daily", "secret"); err != nil {
+			if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); err != nil {
 				t.Fatal(err)
 			}
 
 			interruptVerification(t, fake, cfg.StateDir, reason)
 
 			for range 2 {
-				err := manager.End(t.Context(), cfg.StateDir, "daily", "secret")
+				err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket)
 				if !errors.Is(err, coordinator.ErrInconsistent) || len(fake.actions) != 6 {
 					t.Fatalf("retry after %s: %v, actions %v", reason, err, fake.actions)
 				}
@@ -263,43 +266,56 @@ func TestInterruptedVerificationCleanRetry(t *testing.T) {
 	}
 }
 
+// After rechecking a clean snapshot, persist the interruption before
+// starting any service. A fresh worker must replay the same warning.
 func TestInterruptedVerificationEmptyWarning(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
-	run := readRun(t, cfg.StateDir)
-	run.Phase = journal.Verifying
-	run.Warning = "; " // A damaged record that loses all text when parsed.
+	begin(t, cfg, fake)
+	interruptVerification(t, fake, cfg.StateDir, "crash")
 
-	store, err := journal.Lock(cfg.StateDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := errors.Join(store.Save(run), store.Close()); err != nil {
-		t.Fatal(err)
-	}
-
+	fake.onStart = func(string) error { panic(crashSignal{}) }
 	manager := coordinator.Coordinator{Runtime: fake}
-	if err := manager.Finish(t.Context(), cfg.StateDir, id); !errors.Is(err, coordinator.ErrInconsistent) {
-		t.Fatalf("interrupted verification acknowledged as clean: %v", err)
+
+	err := catchCrash(func() error { return manager.Recover(t.Context(), cfg.StateDir) })
+	if !errors.Is(err, errCrashed) {
+		t.Fatalf("expected interruption during resume: %v", err)
 	}
 
-	idle(t, cfg.StateDir)
+	run := readRun(t, cfg.StateDir)
+	if run.Phase != journal.Resuming || !run.VerificationInterrupted {
+		t.Fatalf("lost interruption before resume: %+v", run)
+	}
+
+	fake.onStart = nil
+	fresh := coordinator.Coordinator{Runtime: fake}
+
+	for range 2 {
+		err := fresh.End(t.Context(), cfg.StateDir, "daily", testTicket)
+
+		var warning *coordinator.InconsistencyError
+		if !errors.As(err, &warning) || warning.Warning != "backup verification was interrupted" {
+			t.Fatalf("interrupted verification acknowledged as clean: %v", err)
+		}
+
+		idle(t, cfg.StateDir)
+	}
 }
 
 func TestRenameDuringPrerequisiteCheck(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
+	begin(t, cfg, fake)
 	probe := observedEngine{fake, func(id string, _ plan.Snapshot) {
-		if id == "id-db" && fake.states["id-other"].Status == "running" {
-			fake.states["id-web"].Name = "old-web"
+		if id == testID("db") && fake.states[testID("other")].Status == "running" {
+			fake.states[testID("web")].Name = "old-web"
 		}
 	}}
 
 	manager := coordinator.Coordinator{Runtime: probe}
-	if err := manager.Finish(t.Context(), cfg.StateDir, id); err == nil || slices.Contains(fake.actions, "start id-web") {
+	err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket)
+
+	if err == nil || slices.Contains(fake.actions, "start "+testID("web")) {
 		t.Fatalf("unexpected recovery after rename: %v, %v", err, fake.actions)
 	}
 }
@@ -311,19 +327,19 @@ func TestDependencyLostWhileInspectingClient(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			t.Parallel()
 			cfg, fake := scenario(t)
-			id := prepare(t, cfg, fake, coordinator.Command)
+			begin(t, cfg, fake)
 			probe := observedEngine{fake, func(id string, state plan.Snapshot) {
-				if id == "id-web" && state.Status == status && fake.states["id-other"].Status == "running" {
-					fake.states["id-db"].Status = "exited"
+				if id == testID("web") && state.Status == status && fake.states[testID("other")].Status == "running" {
+					fake.states[testID("db")].Status = "exited"
 				}
 			}}
 
 			manager := coordinator.Coordinator{Runtime: probe}
-			if err := manager.Finish(t.Context(), cfg.StateDir, id); err == nil {
+			if err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket); err == nil {
 				t.Fatal("declared recovery complete with a stopped database")
 			}
 
-			if status == "exited" && slices.Contains(fake.actions, "start id-web") {
+			if status == "exited" && slices.Contains(fake.actions, "start "+testID("web")) {
 				t.Fatalf("started client with a stopped database: %v", fake.actions)
 			}
 
@@ -337,27 +353,30 @@ func TestDependencyLostWhileInspectingClient(t *testing.T) {
 func TestRenamedContainerNeedsReview(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Hooks)
-	fake.states["id-db"].Name = "old-db"
+	id := begin(t, cfg, fake)
+	fake.states[testID("db")].Name = "old-db"
 	fake.states["new-id"] = &plan.Snapshot{ID: "new-id", Name: "db", Status: "running"}
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if err := manager.Finish(t.Context(), cfg.StateDir, id); err == nil {
+	if err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket); err == nil {
 		t.Fatal("resumed renamed database")
 	}
 
 	run := readRun(t, cfg.StateDir)
-	if run.Phase != journal.Resuming || run.Warning == "" ||
-		!slices.Equal(fake.actions[3:], []string{"start id-other"}) {
+	if run.Phase != journal.Resuming || run.Warning() == "" ||
+		!slices.Equal(fake.actions[3:], []string{"start " + testID("other")}) {
 		t.Fatalf("expected database and client to remain stopped: %+v, %v", run, fake.actions)
 	}
 
 	override := coordinator.Override{Release: []string{"db"}}
-	if err := manager.FinishWith(t.Context(), cfg.StateDir, id, override); !errors.Is(err, coordinator.ErrInconsistent) {
+	if err := manager.FinishWith(t.Context(), cfg.StateDir, id, override); !errors.Is(
+		err,
+		coordinator.ErrInconsistent,
+	) {
 		t.Fatalf("manual release: %v", err)
 	}
 
-	if !slices.Equal(fake.actions[4:], []string{"start id-web"}) {
+	if !slices.Equal(fake.actions[4:], []string{"start " + testID("web")}) {
 		t.Fatalf("unexpected recovery actions: %v", fake.actions)
 	}
 
@@ -368,7 +387,7 @@ func TestReleaseRequiresSettledRequest(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
 	fake.onStop = func(id string) error {
-		if id == "id-db" {
+		if id == testID("db") {
 			fake.unsettled = id
 			fake.states[id].Status = "running"
 
@@ -379,7 +398,7 @@ func TestReleaseRequiresSettledRequest(t *testing.T) {
 	}
 	manager := coordinator.Coordinator{Runtime: fake}
 
-	id, err := manager.Begin(t.Context(), cfg, "daily", "secret")
+	id, err := manager.Begin(t.Context(), cfg, "daily", testTicket)
 	if !errors.Is(err, errUnavailable) {
 		t.Fatal(err)
 	}
@@ -406,7 +425,7 @@ func TestReleaseRequiresSettledRequest(t *testing.T) {
 func TestStaleRecoveryConfirmation(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Hooks)
+	id := begin(t, cfg, fake)
 	manager := coordinator.Coordinator{Runtime: fake}
 
 	for _, mutate := range []func(*journal.Run){
@@ -421,7 +440,8 @@ func TestStaleRecoveryConfirmation(t *testing.T) {
 			t.Fatalf("stale confirmation: %v", err)
 		}
 
-		if run := readRun(t, cfg.StateDir); run.Phase != journal.BackingUp || run.Attempts != 3 || len(fake.actions) != 3 {
+		if run := readRun(t, cfg.StateDir); run.Phase != journal.BackingUp || run.Attempts != 3 ||
+			len(fake.actions) != 3 {
 			t.Fatalf("unexpected changes: %+v, %v", run, fake.actions)
 		}
 	}
@@ -450,14 +470,14 @@ func TestSlowPreflightPreservesStopTimeout(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		cfg, fake := scenario(t)
-		fake.states["id-manual"].Status = "running"
+		fake.states[testID("manual")].Status = "running"
 		spec := cfg.Targets["manual"]
 		spec.StopTimeout = 5 * time.Second
 		cfg.Targets["manual"] = spec
 		probe := &timedEngine{engine: fake}
 		manager := coordinator.Coordinator{Runtime: probe}
 
-		if _, err := manager.Prepare(t.Context(), cfg, "single", coordinator.Command); err != nil {
+		if _, err := manager.Begin(t.Context(), cfg, "single", testTicket); err != nil {
 			t.Fatal(err)
 		}
 
@@ -472,8 +492,8 @@ func TestSlowPreflightPreservesStopTimeout(t *testing.T) {
 func TestRepeatedVerificationMergesWarning(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Hooks)
-	fake.states["id-web"].StartedAt = "2026-01-01T00:00:05Z"
+	begin(t, cfg, fake)
+	fake.states[testID("web")].StartedAt = "2026-01-01T00:00:05Z"
 
 	interrupt := func(target string, stop func()) observedEngine {
 		return observedEngine{fake, func(id string, _ plan.Snapshot) {
@@ -483,38 +503,56 @@ func TestRepeatedVerificationMergesWarning(t *testing.T) {
 		}}
 	}
 
-	// The first pass sees only web before the client disconnects.
+	// The first pass cannot inspect db and sees a change to web.
+	database := fake.states[testID("db")]
+	delete(fake.states, testID("db"))
+
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	first := coordinator.Coordinator{Runtime: interrupt("id-web", cancel)}
-	if err := first.Finish(ctx, cfg.StateDir, id); !errors.Is(err, context.Canceled) {
+	first := coordinator.Coordinator{Runtime: interrupt(testID("web"), cancel)}
+	if err := first.End(ctx, cfg.StateDir, "daily", testTicket); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 
-	// The second pass also sees other, then crashes at the next inspection.
-	fake.states["id-other"].StartedAt = "2026-01-01T00:00:06Z"
+	run := readRun(t, cfg.StateDir)
+	if run.Targets[0].Finding != journal.Unverified || run.Targets[1].Finding != journal.Changed {
+		t.Fatalf("first pass findings: %v", run.Targets)
+	}
 
-	func() {
-		defer func() {
-			if got := recover(); got != (crashSignal{}) {
-				t.Fatalf("expected simulated crash, got %v", got)
-			}
-		}()
+	// The next pass confirms db changed. A failed web inspection cannot
+	// weaken its previous finding. Crash after observing a third change.
+	fake.states[testID("db")] = database
+	database.Name = "old-db"
+	web := fake.states[testID("web")]
+	delete(fake.states, testID("web"))
+	fake.states[testID("other")].StartedAt = "2026-01-01T00:00:06Z"
 
-		_ = (coordinator.Coordinator{Runtime: interrupt("id-manual", func() { panic(crashSignal{}) })}).
-			Recover(t.Context(), cfg.StateDir)
-	}()
+	probe := interrupt(testID("manual"), func() { panic(crashSignal{}) })
+	second := coordinator.Coordinator{Runtime: probe}
 
-	const want = "web, other changed during the backup"
-	if got := readRun(t, cfg.StateDir).Warning; got != want {
+	err := catchCrash(func() error { return second.Recover(t.Context(), cfg.StateDir) })
+	if !errors.Is(err, errCrashed) {
+		t.Fatalf("expected simulated crash, got %v", err)
+	}
+
+	const want = "db, web, other changed during the backup"
+	if got := readRun(t, cfg.StateDir).Warning(); got != want {
 		t.Fatalf("persisted warning = %q, want %q", got, want)
 	}
 
-	var warning *coordinator.InconsistencyError
-	if err := (coordinator.Coordinator{Runtime: fake}).Recover(t.Context(), cfg.StateDir); !errors.As(err, &warning) ||
-		warning.Warning != want {
-		t.Fatalf("recover = %v, want %q", err, want)
+	database.Name = "db"
+	fake.states[testID("web")] = web
+
+	fresh := coordinator.Coordinator{Runtime: fake}
+	for _, result := range []error{
+		fresh.Recover(t.Context(), cfg.StateDir),
+		fresh.End(t.Context(), cfg.StateDir, "daily", testTicket),
+	} {
+		var warning *coordinator.InconsistencyError
+		if !errors.As(result, &warning) || warning.Warning != want {
+			t.Fatalf("recovery or replay = %v, want %q", result, want)
+		}
 	}
 }
 
@@ -526,7 +564,7 @@ func TestCompletedVerificationIsNotInterrupted(t *testing.T) {
 	cfg, fake := scenario(t)
 	manager := coordinator.Coordinator{Runtime: fake}
 
-	if _, err := manager.Begin(t.Context(), cfg, "daily", "secret"); err != nil {
+	if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
@@ -535,17 +573,17 @@ func TestCompletedVerificationIsNotInterrupted(t *testing.T) {
 
 	// manual is the last target the consistency check inspects.
 	probe := observedEngine{fake, func(id string, _ plan.Snapshot) {
-		if id == "id-manual" {
+		if id == testID("manual") {
 			cancel()
 		}
 	}}
 
 	first := coordinator.Coordinator{Runtime: probe}
-	if err := first.End(ctx, cfg.StateDir, "daily", "secret"); !errors.Is(err, context.Canceled) {
+	if err := first.End(ctx, cfg.StateDir, "daily", testTicket); !errors.Is(err, context.Canceled) {
 		t.Fatalf("end after cancellation: %v", err)
 	}
 
-	if run := readRun(t, cfg.StateDir); run.Phase != journal.Resuming || run.Warning != "" || len(fake.actions) != 3 {
+	if run := readRun(t, cfg.StateDir); run.Phase != journal.Resuming || run.Warning() != "" || len(fake.actions) != 3 {
 		t.Fatalf("unexpected completed check: %+v, actions %v", run, fake.actions)
 	}
 

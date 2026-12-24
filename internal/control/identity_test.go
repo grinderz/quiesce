@@ -40,6 +40,8 @@ func TestFinalInspectIdentity(t *testing.T) {
 
 			err = store.Save(&journal.Run{
 				Version: journal.Version, RunID: "run", StartedAt: time.Now(), Phase: journal.Resuming, Plan: "daily",
+				Owner:      &journal.Owner{ContainerID: strings.Repeat("c", 64), StartedAt: time.Now()},
+				TicketHash: strings.Repeat("d", 64),
 				Targets: []journal.Target{{
 					Name: "db", ContainerID: database, ContainerName: "db", Before: "running", Step: journal.Started,
 					Ready: "running", StopTimeout: time.Minute, ReadyTimeout: time.Minute, ExitCodes: []int{0},

@@ -42,5 +42,6 @@ func newServe(path *string) *cobra.Command {
 }
 
 func socketFlag(cmd *cobra.Command, socket *string) {
-	cmd.Flags().StringVar(socket, "socket", "", "query a daemon at this Unix socket without reading local configuration")
+	cmd.Flags().
+		StringVar(socket, "socket", "", "query a daemon at this Unix socket without reading local configuration")
 }

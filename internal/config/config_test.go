@@ -225,7 +225,7 @@ func TestDecodeInvalid(t *testing.T) {
 		{"subsecond ready", "requires: [db]", "ready_timeout: 999ms", "at least 1s"},
 		{"socket in state", minimal, minimal + "state_dir: /srv/q\ncontrol_socket: /srv/q/c.sock", "outside state_dir"},
 		{"socket below state", minimal, minimal + "state_dir: /q\ncontrol_socket: /q/run/c.sock", "outside state_dir"},
-		{"engine in state", minimal, minimal + "state_dir: /q\ndocker: {socket: /q/last-end.json}", "outside state_dir"},
+		{"engine in state", minimal, minimal + "state_dir: /q\ndocker: {socket: /q/last-end-v2.json}", "outside state_dir"},
 		{"uppercase project", "container: database", "compose: {project: Reader, service: db}", "lowercase project"},
 		{"dotted project", "container: database", "compose: {project: a.b, service: db}", "lowercase project"},
 		{"empty readiness", "requires: [db]", "ready: ''", "ready"},

@@ -232,7 +232,11 @@ func hookEngine(t *testing.T, changed *atomic.Bool) string {
 		case prefix + owner + "/json":
 			reply(w, http.StatusOK, container.InspectResponse{
 				ID: owner, Name: "/backup", Config: &container.Config{},
-				State: &container.State{Status: container.StateRunning, Running: true, StartedAt: "2026-01-01T10:00:00Z"},
+				State: &container.State{
+					Status:    container.StateRunning,
+					Running:   true,
+					StartedAt: "2026-01-01T10:00:00Z",
+				},
 			})
 		default:
 			t.Errorf("unexpected Docker request %s %s", r.Method, r.RequestURI)

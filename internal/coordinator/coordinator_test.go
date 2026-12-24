@@ -16,7 +16,12 @@ import (
 	"github.com/grinderz/quiesce/internal/plan"
 )
 
+const testTicket = "AAAAAAAAAAAAAAAAAAAAAAAAAA"
+
 var errUnavailable = errors.New("private runtime diagnostic")
+
+// Give each short fixture name a distinct full-length Docker ID.
+func testID(name string) string { return fmt.Sprintf("%064x", name) }
 
 type engine struct {
 	states    map[string]*plan.Snapshot
@@ -30,7 +35,7 @@ type engine struct {
 }
 
 func (e *engine) Resolve(ctx context.Context, sel config.Selector) (plan.Snapshot, error) {
-	return e.Inspect(ctx, "id-"+*sel.Container)
+	return e.Inspect(ctx, testID(*sel.Container))
 }
 
 func (e *engine) Inspect(_ context.Context, id string) (plan.Snapshot, error) {
@@ -94,7 +99,9 @@ plans:
   daily:
     targets: [db, web, other, manual]
     hook_owner: {docker: {container: backup}}
-  single: {targets: [manual]}
+  single:
+    targets: [manual]
+    hook_owner: {docker: {container: backup}}
 `
 
 	cfg, err := config.Decode(strings.NewReader(spec))
@@ -107,23 +114,23 @@ plans:
 	runtime := &engine{states: map[string]*plan.Snapshot{}}
 
 	for _, name := range []string{"db", "web", "other", "manual", "backup"} {
-		id := "id-" + name
+		id := testID(name)
 		runtime.states[id] = &plan.Snapshot{
 			ID: id, Name: name, Status: "running", Health: "healthy", HasHealthcheck: true, StartedAt: "2026-01-01T00:00:00Z",
 		}
 	}
 
-	runtime.states["id-manual"].Status = "exited"
+	runtime.states[testID("manual")].Status = "exited"
 
 	return cfg, runtime
 }
 
-func prepare(t *testing.T, cfg *config.Config, fake *engine, mode coordinator.Mode) string {
+func begin(t *testing.T, cfg *config.Config, fake coordinator.Runtime) string {
 	t.Helper()
 
-	id, err := (coordinator.Coordinator{Runtime: fake}).Prepare(t.Context(), cfg, "daily", mode)
+	id, err := (coordinator.Coordinator{Runtime: fake}).Begin(t.Context(), cfg, "daily", testTicket)
 	if err != nil || id == "" {
-		t.Fatalf("Prepare() = %q, %v", id, err)
+		t.Fatalf("Begin() = %q, %v", id, err)
 	}
 
 	return id
@@ -151,22 +158,27 @@ func idle(t *testing.T, dir string) {
 func TestReservation(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	fake.states["id-other"].ExitCode = 143
-	id := prepare(t, cfg, fake, coordinator.Command)
+	fake.states[testID("other")].ExitCode = 143
+	id := begin(t, cfg, fake)
 
 	current := readRun(t, cfg.StateDir)
-	if current.Phase != journal.BackingUp || current.RunID != id || current.Owner != nil ||
+	if current.Phase != journal.BackingUp || current.RunID != id ||
+		current.Owner == nil || current.Owner.ContainerID != testID("backup") ||
 		current.Targets[2].ExitCode == nil || *current.Targets[2].ExitCode != 143 {
 		t.Fatalf("unexpected reservation: %+v", current)
 	}
 
 	next := coordinator.Coordinator{Runtime: fake}
-	if _, err := next.Prepare(t.Context(), cfg, "single", coordinator.Command); !errors.Is(err, coordinator.ErrActive) {
+	if _, err := next.Begin(t.Context(), cfg, "single", testTicket); !errors.Is(err, coordinator.ErrActive) {
 		t.Fatalf("second plan: %v", err)
 	}
 
+	confirmation := coordinator.Override{Observed: current}
 	for _, stale := range []string{"", "wrong"} {
-		if err := next.Finish(t.Context(), cfg.StateDir, stale); !errors.Is(err, coordinator.ErrRunID) {
+		if err := next.FinishWith(t.Context(), cfg.StateDir, stale, confirmation); !errors.Is(
+			err,
+			coordinator.ErrRunID,
+		) {
 			t.Errorf("wrong ID: %v", err)
 		}
 	}
@@ -175,7 +187,7 @@ func TestReservation(t *testing.T) {
 		t.Errorf("missing confirmation: %v", err)
 	}
 
-	if got := readRun(t, cfg.StateDir); got.Phase != journal.BackingUp || got.Error == "" || len(fake.actions) != 3 {
+	if got := readRun(t, cfg.StateDir); got.Phase != journal.BackingUp || got.Error != "" || len(fake.actions) != 3 {
 		t.Fatalf("released reservation or restarted early: %+v %v", got, fake.actions)
 	}
 
@@ -183,11 +195,14 @@ func TestReservation(t *testing.T) {
 	clear(cfg.Targets)
 	clear(cfg.Plans)
 
-	if err := next.Finish(t.Context(), cfg.StateDir, id); err != nil {
+	if err := next.End(t.Context(), cfg.StateDir, "daily", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
-	want := []string{"stop id-other", "stop id-web", "stop id-db", "start id-db", "start id-other", "start id-web"}
+	want := []string{
+		"stop " + testID("other"), "stop " + testID("web"), "stop " + testID("db"),
+		"start " + testID("db"), "start " + testID("other"), "start " + testID("web"),
+	}
 	if !slices.Equal(fake.actions, want) {
 		t.Errorf("actions = %v, want %v", fake.actions, want)
 	}
@@ -204,19 +219,19 @@ func TestOwnerRecovery(t *testing.T) {
 		ended  bool
 	}{
 		{"still running", func(*engine) {}, false},
-		{"unreachable", func(fake *engine) { delete(fake.states, "id-backup") }, false},
-		{"replaced", func(fake *engine) { fake.states["id-backup"].ID = "new-id" }, false},
-		{"uncertain state", func(fake *engine) { fake.states["id-backup"].Status = "restarting" }, false},
-		{"unknown lifetime", func(fake *engine) { fake.states["id-backup"].StartedAt = "" }, false},
-		{"older lifetime", func(fake *engine) { fake.states["id-backup"].StartedAt = "2025-01-01T00:00:00Z" }, false},
-		{"restarted", func(fake *engine) { fake.states["id-backup"].StartedAt = "2026-01-01T00:00:01Z" }, true},
-		{"exited", func(fake *engine) { fake.states["id-backup"].Status = "exited" }, true},
-		{"removed", func(fake *engine) { fake.removed = map[string]bool{"id-backup": true} }, true},
+		{"unreachable", func(fake *engine) { delete(fake.states, testID("backup")) }, false},
+		{"replaced", func(fake *engine) { fake.states[testID("backup")].ID = "new-id" }, false},
+		{"uncertain state", func(fake *engine) { fake.states[testID("backup")].Status = "restarting" }, false},
+		{"unknown lifetime", func(fake *engine) { fake.states[testID("backup")].StartedAt = "" }, false},
+		{"older lifetime", func(fake *engine) { fake.states[testID("backup")].StartedAt = "2025-01-01T00:00:00Z" }, false},
+		{"restarted", func(fake *engine) { fake.states[testID("backup")].StartedAt = "2026-01-01T00:00:01Z" }, true},
+		{"exited", func(fake *engine) { fake.states[testID("backup")].Status = "exited" }, true},
+		{"removed", func(fake *engine) { fake.removed = map[string]bool{testID("backup"): true} }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			cfg, fake := scenario(t)
-			prepare(t, cfg, fake, coordinator.Hooks)
+			begin(t, cfg, fake)
 			tc.change(fake)
 			next := coordinator.Coordinator{Runtime: fake}
 
@@ -235,7 +250,8 @@ func TestOwnerRecovery(t *testing.T) {
 				t.Errorf("premature recovery: %v, %v", err, fake.actions)
 			}
 
-			if got := readRun(t, cfg.StateDir); got.Phase != journal.BackingUp || strings.Contains(got.Error, "private") {
+			if got := readRun(t, cfg.StateDir); got.Phase != journal.BackingUp ||
+				strings.Contains(got.Error, "private") {
 				t.Errorf("unsafe public error: %v", got)
 			}
 		})
@@ -246,30 +262,32 @@ func TestInterruptedResume(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		cfg, fake := scenario(t)
-		id := prepare(t, cfg, fake, coordinator.Command)
-		fake.states["id-db"].Health = "starting"
+		begin(t, cfg, fake)
+		fake.states[testID("db")].Health = "starting"
 
 		started := time.Now()
 		next := coordinator.Coordinator{Runtime: fake}
 
-		err := next.Finish(t.Context(), cfg.StateDir, id)
+		err := next.End(t.Context(), cfg.StateDir, "daily", testTicket)
 		if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) != 5*time.Second {
 			t.Fatalf("readiness timeout: %v", err)
 		}
 
 		run := readRun(t, cfg.StateDir)
+		want := []string{"start " + testID("db"), "start " + testID("other")}
+
 		if run.Phase != journal.Resuming || !slices.Equal(run.Pending(), []string{"db", "web"}) ||
-			!strings.Contains(run.Error, "5s") || !slices.Equal(fake.actions[3:], []string{"start id-db", "start id-other"}) {
+			!strings.Contains(run.Error, "5s") || !slices.Equal(fake.actions[3:], want) {
 			t.Fatalf("bad partial recovery: %+v %v", run, fake.actions)
 		}
 
-		fake.states["id-db"].Health = "healthy"
+		fake.states[testID("db")].Health = "healthy"
 
 		if err := next.Recover(t.Context(), cfg.StateDir); err != nil {
 			t.Fatal(err)
 		}
 
-		if !slices.Equal(fake.actions[5:], []string{"start id-web"}) {
+		if !slices.Equal(fake.actions[5:], []string{"start " + testID("web")}) {
 			t.Errorf("unexpected repeated starts: %v", fake.actions)
 		}
 
@@ -280,11 +298,11 @@ func TestInterruptedResume(t *testing.T) {
 func TestReplacement(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
-	fake.states["id-db"].ID = "replacement"
+	begin(t, cfg, fake)
+	fake.states[testID("db")].ID = "replacement"
 
 	next := coordinator.Coordinator{Runtime: fake}
-	if err := next.Finish(t.Context(), cfg.StateDir, id); err == nil {
+	if err := next.End(t.Context(), cfg.StateDir, "daily", testTicket); err == nil {
 		t.Fatal("replacement accepted")
 	}
 
@@ -293,7 +311,7 @@ func TestReplacement(t *testing.T) {
 	}
 
 	run := readRun(t, cfg.StateDir)
-	if !slices.Equal(fake.actions[3:], []string{"start id-other"}) ||
+	if !slices.Equal(fake.actions[3:], []string{"start " + testID("other")}) ||
 		!slices.Equal(run.Pending(), []string{"db", "web"}) ||
 		!strings.Contains(run.Error, "identity changed") {
 		t.Errorf("unexpected recovery: %+v %v", run, fake.actions)
@@ -314,14 +332,17 @@ func TestFailedPreparation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			cfg, fake := scenario(t)
-			tc.modify(fake.states["id-web"])
+			tc.modify(fake.states[testID("web")])
 
 			manager := coordinator.Coordinator{Runtime: fake}
-			if _, err := manager.Prepare(t.Context(), cfg, "daily", coordinator.Command); err == nil {
+			if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); err == nil {
 				t.Fatal("bad stop allowed the backup")
 			}
 
-			want := []string{"stop id-other", "stop id-web", "start id-other", "start id-web"}
+			want := []string{
+				"stop " + testID("other"), "stop " + testID("web"),
+				"start " + testID("other"), "start " + testID("web"),
+			}
 			if !slices.Equal(fake.actions, want) {
 				t.Errorf("rollback = %v, want %v", fake.actions, want)
 			}
@@ -342,7 +363,7 @@ func TestDelayedStop(t *testing.T) {
 	}
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if _, err := manager.Prepare(t.Context(), cfg, "daily", coordinator.Command); !errors.Is(err, errUnavailable) {
+	if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); !errors.Is(err, errUnavailable) {
 		t.Fatalf("unresolved stop: %v", err)
 	}
 
@@ -350,7 +371,8 @@ func TestDelayedStop(t *testing.T) {
 		t.Fatalf("accepted stale running state: %v", err)
 	}
 
-	if run := readRun(t, cfg.StateDir); run.Targets[2].Step != journal.Stopping || strings.Contains(run.Error, "private") {
+	if run := readRun(t, cfg.StateDir); run.Targets[2].Step != journal.Stopping ||
+		strings.Contains(run.Error, "private") {
 		t.Fatalf("lost stop intent or leaked diagnostic: %+v", run)
 	}
 
@@ -362,7 +384,7 @@ func TestDelayedStop(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if want := []string{"stop id-other", "start id-other"}; !slices.Equal(fake.actions, want) {
+	if want := []string{"stop " + testID("other"), "start " + testID("other")}; !slices.Equal(fake.actions, want) {
 		t.Errorf("wrong recovery %v", fake.actions)
 	}
 
@@ -374,12 +396,16 @@ func TestAllStopped(t *testing.T) {
 	cfg, fake := scenario(t)
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if _, err := manager.Prepare(t.Context(), cfg, "single", coordinator.Hooks); err == nil {
+	single := cfg.Plans["single"]
+	cfg.Plans["single"] = config.Plan{Targets: single.Targets}
+
+	if _, err := manager.Begin(t.Context(), cfg, "single", testTicket); err == nil {
 		t.Fatal("missing hook owner accepted")
 	}
 
-	id, err := manager.Prepare(t.Context(), cfg, "single", coordinator.Command)
-	if err != nil {
+	cfg.Plans["single"] = single
+
+	if _, err := manager.Begin(t.Context(), cfg, "single", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
@@ -387,7 +413,11 @@ func TestAllStopped(t *testing.T) {
 		t.Fatalf("missing reservation: %+v", run)
 	}
 
-	if err := manager.Finish(t.Context(), cfg.StateDir, id); err != nil {
+	if _, err := manager.Begin(t.Context(), cfg, "daily", "another"); !errors.Is(err, coordinator.ErrActive) {
+		t.Fatalf("second plan: %v", err)
+	}
+
+	if err := manager.End(t.Context(), cfg.StateDir, "single", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
@@ -402,12 +432,12 @@ func TestUnconfirmedOwnerBeforeBackup(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
 	fake.onStop = func(string) error {
-		fake.states["id-backup"].Status = "exited"
+		fake.states[testID("backup")].Status = "exited"
 		return nil
 	}
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if _, err := manager.Prepare(t.Context(), cfg, "daily", coordinator.Hooks); err == nil {
+	if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); err == nil {
 		t.Fatal("disappearing owner allowed the backup")
 	}
 
@@ -423,10 +453,10 @@ var errPortTaken = fmt.Errorf("%w: port is already allocated", plan.ErrRefused)
 func TestRefusedStartRetries(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
+	begin(t, cfg, fake)
 
 	fake.onStart = func(id string) error {
-		if id != "id-db" {
+		if id != testID("db") {
 			return nil
 		}
 
@@ -436,7 +466,7 @@ func TestRefusedStartRetries(t *testing.T) {
 	}
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if err := manager.Finish(t.Context(), cfg.StateDir, id); !errors.Is(err, plan.ErrRefused) {
+	if err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket); !errors.Is(err, plan.ErrRefused) {
 		t.Fatalf("refused start = %v", err)
 	}
 
@@ -453,7 +483,7 @@ func TestRefusedStartRetries(t *testing.T) {
 
 	if starts := slices.Collect(func(yield func(string) bool) {
 		for _, action := range fake.actions {
-			if action == "start id-db" && !yield(action) {
+			if action == "start "+testID("db") && !yield(action) {
 				return
 			}
 		}
@@ -468,7 +498,7 @@ func TestRefusedStopRollsBack(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
 	fake.onStop = func(id string) error {
-		if id != "id-web" {
+		if id != testID("web") {
 			return nil
 		}
 
@@ -478,12 +508,13 @@ func TestRefusedStopRollsBack(t *testing.T) {
 	}
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if _, err := manager.Prepare(t.Context(), cfg, "daily", coordinator.Command); !errors.Is(err, plan.ErrRefused) {
+	if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); !errors.Is(err, plan.ErrRefused) {
 		t.Fatalf("refused stop = %v", err)
 	}
 
 	// The running web needs no start. The stopped peer is restored.
-	if want := []string{"stop id-other", "stop id-web", "start id-other"}; !slices.Equal(fake.actions, want) {
+	want := []string{"stop " + testID("other"), "stop " + testID("web"), "start " + testID("other")}
+	if !slices.Equal(fake.actions, want) {
 		t.Errorf("rollback = %v, want %v", fake.actions, want)
 	}
 
@@ -494,15 +525,15 @@ func TestRestartDuringPreparation(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
 	fake.onStop = func(id string) error {
-		if id == "id-db" {
-			fake.states["id-web"].StartedAt = "2026-01-01T00:00:05Z"
+		if id == testID("db") {
+			fake.states[testID("web")].StartedAt = "2026-01-01T00:00:05Z"
 		}
 
 		return nil
 	}
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if _, err := manager.Prepare(t.Context(), cfg, "daily", coordinator.Command); err == nil {
+	if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); err == nil {
 		t.Fatal("a restart during preparation allowed the backup")
 	}
 
@@ -512,11 +543,11 @@ func TestRestartDuringPreparation(t *testing.T) {
 func TestReleaseRemovedTarget(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
-	fake.removed = map[string]bool{"id-db": true}
+	id := begin(t, cfg, fake)
+	fake.removed = map[string]bool{testID("db"): true}
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if err := manager.Finish(t.Context(), cfg.StateDir, id); !errors.Is(err, plan.ErrGone) {
+	if err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket); !errors.Is(err, plan.ErrGone) {
 		t.Fatalf("removed prerequisite = %v", err)
 	}
 
@@ -534,7 +565,7 @@ func TestReleaseRemovedTarget(t *testing.T) {
 		t.Fatalf("release = %v", err)
 	}
 
-	if !slices.Contains(fake.actions, "start id-web") || slices.Contains(fake.actions, "start id-db") {
+	if !slices.Contains(fake.actions, "start "+testID("web")) || slices.Contains(fake.actions, "start "+testID("db")) {
 		t.Errorf("unexpected release recovery: %v", fake.actions)
 	}
 
@@ -546,25 +577,24 @@ func TestInconsistentBackup(t *testing.T) {
 	cfg, fake := scenario(t)
 	manager := coordinator.Coordinator{Runtime: fake}
 
-	const ticket = "AAAAAAAAAAAAAAAAAAAAAAAAAA"
-	if _, err := manager.Begin(t.Context(), cfg, "daily", ticket); err != nil {
+	if _, err := manager.Begin(t.Context(), cfg, "daily", testTicket); err != nil {
 		t.Fatal(err)
 	}
 
 	// For example, the Docker daemon restarted a container with restart: always.
-	fake.states["id-web"].Status = "running"
-	fake.states["id-web"].StartedAt = "2026-01-01T00:00:05Z"
+	fake.states[testID("web")].Status = "running"
+	fake.states[testID("web")].StartedAt = "2026-01-01T00:00:05Z"
 
 	for attempt := range 2 {
 		var warning *coordinator.InconsistencyError
 
-		err := manager.End(t.Context(), cfg.StateDir, "daily", ticket)
+		err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket)
 		if !errors.As(err, &warning) || warning.Warning != "web changed during the backup" {
 			t.Fatalf("attempt %d: end = %v", attempt, err)
 		}
 	}
 
-	if slices.Contains(fake.actions, "start id-web") {
+	if slices.Contains(fake.actions, "start "+testID("web")) {
 		t.Errorf("restarted a running target: %v", fake.actions)
 	}
 
@@ -576,11 +606,11 @@ func TestInconsistentBackup(t *testing.T) {
 func TestRolledBackStartRetries(t *testing.T) {
 	t.Parallel()
 	cfg, fake := scenario(t)
-	id := prepare(t, cfg, fake, coordinator.Command)
+	begin(t, cfg, fake)
 
-	fake.rolledBack = "id-db"
+	fake.rolledBack = testID("db")
 	fake.onStart = func(id string) error {
-		if id != "id-db" {
+		if id != testID("db") {
 			return nil
 		}
 
@@ -590,7 +620,7 @@ func TestRolledBackStartRetries(t *testing.T) {
 	}
 
 	manager := coordinator.Coordinator{Runtime: fake}
-	if err := manager.Finish(t.Context(), cfg.StateDir, id); !errors.Is(err, plan.ErrRefused) {
+	if err := manager.End(t.Context(), cfg.StateDir, "daily", testTicket); !errors.Is(err, plan.ErrRefused) {
 		t.Fatalf("rolled back start = %v", err)
 	}
 
@@ -598,7 +628,7 @@ func TestRolledBackStartRetries(t *testing.T) {
 
 	db := run.Targets[0]
 	if db.Step != journal.Stopped || db.StartBaseline != "2026-01-01T00:00:00Z" ||
-		db.StartErrorWasEmpty == nil || !*db.StartErrorWasEmpty {
+		!db.StartErrorWasEmpty {
 		t.Fatalf("rolled back start left %+v", db)
 	}
 
@@ -620,7 +650,7 @@ func TestRolledBackStartRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if starts := countActions(fake.actions, "start id-db"); starts != 2 {
+	if starts := countActions(fake.actions, "start "+testID("db")); starts != 2 {
 		t.Errorf("expected a second start, got %v", fake.actions)
 	}
 

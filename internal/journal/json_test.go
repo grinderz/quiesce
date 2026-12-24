@@ -1,38 +1,45 @@
 package journal
 
 import (
-	"encoding/json"
+	"bytes"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
+
+func recordBytes(tb testing.TB, run *Run) []byte {
+	tb.Helper()
+
+	var data bytes.Buffer
+	if err := encodeRecord(&data, run); err != nil {
+		tb.Fatal(err)
+	}
+
+	return data.Bytes()
+}
 
 func TestDuplicateJournalFields(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	store := lockStore(t, dir)
-	run := sampleRun()
-	run.Owner = &Owner{ContainerID: "owner", StartedAt: run.StartedAt}
+	run := frozenRun()
 
-	data, err := json.Marshal(run)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := recordBytes(t, run)
 
 	// Each second value would otherwise leave a valid but ambiguous journal.
 	for _, tc := range []struct{ field, extra string }{
 		{`"phase":`, `"phase":"resuming"`},
 		{`"phase":`, `"Phase":"resuming"`},
-		{`"phase":`, `"PHASE":"resuming"`},
 		{`"phase":`, `"ph\u0061se":"resuming"`},
-		{`"container_id":"owner"`, `"Container_ID":"other"`},
-		{`"container_id":"id"`, `"container_\u0069d":"other"`},
+		{`"container_id":"` + run.Owner.ContainerID + `"`, `"Container_ID":"` + testID("other") + `"`},
+		{`"container_id":"` + run.Targets[0].ContainerID + `"`, `"container_\u0069d":"` + testID("other") + `"`},
 		{`"step":`, `"STEP":"stopped"`},
-		{`"step":`, `"start_failure_reported":true,"START_FAILURE_REPORTED":false`},
+		{`"step":`, `"start_failure_reported":true,"start_failure_reported":false`},
 	} {
 		text := strings.Replace(string(data), tc.field, tc.extra+","+tc.field, 1)
 		if err := os.WriteFile(filepath.Join(dir, activeFile), []byte(text), fileMode); err != nil {
@@ -45,56 +52,106 @@ func TestDuplicateJournalFields(t *testing.T) {
 	}
 }
 
+func TestUnknownFieldDiagnosis(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	for _, text := range []string{
+		`{"version":2,"warning":"unexpected"}`,
+		`{"warning":"unexpected","version":1,"vers\u0069on":2}`,
+		`{"warning":"unexpected","version":1`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, activeFile), []byte(text), fileMode); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := Read(dir)
+		if got != nil || !errors.Is(err, errInvalid) || !errors.Is(err, jsonv2.ErrUnknownName) {
+			t.Errorf("expected the original schema error for %s, got %v", text, err)
+		}
+	}
+}
+
 func TestDuplicateReceiptFields(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	store := lockStore(t, dir)
+	key := testID("ticket")
+	other := testID("other")
 
 	for _, text := range []string{
-		`{"key":"other","key":"one"}`,
-		`{"Key":"other","KEY":"one"}`,
-		`{"key":"other","k\u0065y":"one"}`,
-		`{"key":"one","warning":"db changed","Warning":""}`,
+		`{"key":"` + other + `","key":"` + key + `","warning":""}`,
+		`{"key":"` + other + `","k\u0065y":"` + key + `","warning":""}`,
+		`{"key":"` + key + `","warning":"db changed","warning":""}`,
+		`{"key":"` + key + `","warning":"db changed","Warning":""}`,
+		`{"key":"` + key + `","Warning":""}`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, receiptFile), []byte(text), fileMode); err != nil {
 			t.Fatal(err)
 		}
 
-		if done, _, err := store.Completed("one"); done || !errors.Is(err, errInvalid) {
+		if done, _, err := store.Completed(key); done || !errors.Is(err, errInvalid) {
 			t.Errorf("accepted ambiguous receipt %s: %v", text, err)
 		}
 	}
 }
 
-func TestLegacyJournalJSON(t *testing.T) {
+func TestJournalFieldNames(t *testing.T) {
 	t.Parallel()
 
-	// Older readers accept a single case variant, numeric nanoseconds and
-	// missing optional fields. Two fields matching the same name are invalid.
-	const data = `{"version":1,"run_id":"old","plan":"daily","Phase":"resuming",
-		"started_at":"2026-01-02T03:04:05.123456789+03:00",
-		"targets":[{"name":"db","container_id":"id","before":"running","step":"stopped",
-		"ready":"running","ready_timeout":123456789,"stop_timeout":60000000000,"exit_codes":[0]}]}`
+	run := frozenRun()
 
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, activeFile), []byte(data), fileMode); err != nil {
-		t.Fatal(err)
-	}
+	data := recordBytes(t, run)
 
-	run, err := Read(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	text := strings.Replace(string(data), `"phase":`, `"Phase":`, 1)
 
-	want := time.Date(2026, time.January, 2, 0, 4, 5, 123456789, time.UTC)
-	if run.Phase != Resuming || !run.StartedAt.Equal(want) || run.Targets[0].StopTimeout != time.Minute ||
-		run.Targets[0].ReadyTimeout != 123456789*time.Nanosecond {
-		t.Errorf("legacy journal decoded incorrectly: %+v", run)
+	var decoded Run
+	if err := decodeRecord(strings.NewReader(text), &decoded); !errors.Is(err, errInvalid) {
+		t.Errorf("accepted noncanonical field name: %v", err)
 	}
+}
 
-	if got, ok := parseReceipt([]byte(`{"Key":"one","WARNING":"db changed"}`)); !ok ||
-		got.Key != "one" || got.Warning != "db changed" {
-		t.Errorf("legacy receipt decoded incorrectly: %+v", got)
-	}
+func FuzzJournalRecord(f *testing.F) {
+	seed := recordBytes(f, frozenRun())
+	f.Add(seed)
+	f.Add(seed[:len(seed)-1])
+	f.Add(bytes.Replace(seed, []byte(`"phase":`), []byte(`"phase":"resuming","phase":`), 1))
+	f.Add([]byte(`{"phase":"preparing","ph\u0061se":"resuming"}`))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var run Run
+		if err := decodeRecord(bytes.NewReader(data), &run); err != nil {
+			if !errors.Is(err, errInvalid) {
+				t.Fatalf("unclassified decode failure: %v", err)
+			}
+
+			return
+		}
+
+		// IsValid rejects trailing data, invalid UTF-8 and duplicate names.
+		if !jsontext.Value(data).IsValid() {
+			t.Fatal("accepted malformed or ambiguous JSON")
+		}
+
+		if run.Validate() != nil {
+			return
+		}
+
+		// A record accepted for recovery must survive the next durable write.
+		encoded := recordBytes(t, &run)
+
+		var saved Run
+		if err := decodeRecord(bytes.NewReader(encoded), &saved); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := saved.Validate(); err != nil {
+			t.Fatal(err)
+		}
+
+		if !bytes.Equal(recordBytes(t, &saved), encoded) {
+			t.Fatal("unstable journal encoding")
+		}
+	})
 }

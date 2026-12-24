@@ -1,4 +1,4 @@
-# Recovery and hook compatibility
+# Recovery and hook behavior
 
 The journal answers two questions. Can a backup still be reading files?
 Can an earlier Docker request still change a container? A service can
@@ -14,7 +14,7 @@ to the relevant tests.
 | `preparing` | Frozen plan saved before the first stop | Stop dependents first, check exits, start times and owner, then save `backing_up` before granting the backup | Enter `resuming` for rollback. The backup never received permission |
 | `backing_up` | Backup may have received permission | Save `backup_ended` after a matching end, operator confirmation or evidence that the original owner exited | Keep the reservation while the owner could still be reading |
 | `backup_ended` | End confirmed, no verification started | Save `verifying` before inspecting targets | Start verification even if the owner is alive. No interruption warning is due yet |
-| `verifying` | Consistency inspection may be in progress | Check identity, state and recorded start time for every target, including skipped and released ones. Save `resuming` with any warnings before restarting services | Repeat the check and always warn. Merge new findings into the saved warning |
+| `verifying` | Consistency inspection may be in progress | Check identity, state and recorded start time for every target, including skipped and released ones. Save `resuming` with any warnings before restarting services | Repeat the check and always warn. Keep the strongest saved finding per target |
 | `resuming` | Restore or rollback started | Recheck prerequisites, restore recorded services and verify every required target again. Save the hook receipt before removing the active record | Resolve interrupted actions and recheck readiness without running the snapshot check again |
 
 Only exit 0 from `begin` permits the caller to start reading. An existing
@@ -136,9 +136,17 @@ point on, it saves each new finding before the next Docker read.
 If a write fails or the worker exits, a temporary change may disappear
 before the next inspection.
 A worker **entering** from `verifying` repeats the checks and keeps the
-merged findings. If no warning remains after parsing and reinspection,
-it records `backup verification was interrupted`. This can flag a clean
-snapshot even if the first worker stopped before its first inspection.
+strongest finding per target. A confirmed change supersedes a failed
+inspection. Later success cannot clear either finding. When entering
+`resuming`, the worker records whether verification was interrupted.
+If no specific finding survives, the warning reads
+`backup verification was interrupted`. This can flag a clean snapshot
+even if the first worker stopped before its first inspection.
+
+A manual release on entry to `backup_ended` or during a verification
+retry is saved before checking cancellation or inspecting another
+target. Recovery still checks the released target for changes and
+leaves it alone during restart.
 
 After the final inspection, the [worker](../internal/coordinator/resume.go)
 saves the result with `resuming` before any start, even if the caller
@@ -158,31 +166,35 @@ header, a warning produces HTTP 409 so the client retains its ticket.
 Retry with a client that accepts warnings and the same ticket before
 another hook pair replaces the receipt.
 
-## Journal compatibility
+## Journal format
 
 All plans sharing `state_dir` share one reservation, even when every
 target was already stopped. The [store](../internal/journal/store.go)
-publishes `active.json` and `last-end.json` by syncing a private temporary
-file, renaming it atomically and syncing the directory. Keep `journal.lock`
-in place. It must be a regular file owned by the daemon user with mode
-`0600` and one link.
+syncs a private temporary file, renames it atomically, then syncs the
+directory. Keep `journal.lock` in place. It must be a regular file owned
+by the daemon user with mode `0600` and one link.
 
-[Journal validation](../internal/journal/run.go) rejects unknown phases
-and versions. Active records and receipts reject duplicate fields,
-including escaped names and case variants.
+- `active.json` holds a format 2 run. The owner ID and start time,
+  ticket fingerprint, and each target's full container ID and name
+  are required. Timeouts use the same policy as the plan and are
+  written as integer nanoseconds. The minimum is one second.
+- A target's `finding` is absent, `unverified` or `changed`. The
+  `verification_interrupted` flag records reentry into verification.
+  Status and completion group findings by severity in plan order.
+  Only the resulting message is capped at 63 KiB. Truncation keeps
+  whole target names and marks the omitted tail.
+- `last-end-v2.json` holds the latest completion. Both fields are
+  required. `key` is the plan and ticket fingerprint. `warning` is
+  the exact message returned on replay, empty for a clean recovery.
+  Writing the receipt precedes removing the active record.
 
-- A missing `container_name` limits identity checks to the recorded ID.
-- Each start records `start_error_was_empty` even when false. If absent,
-  a Docker error may predate the attempt. Without `start_baseline`, the
-  timestamp and error comparisons in the start table are unavailable.
-  An absent `start_failure_reported` means no failure reply was recorded.
-- Clean receipts are JSON strings. Warning receipts are JSON objects.
-  Readers accept up to 4 MiB and reject trailing data. Warnings have a
-  63 KiB limit with a truncation marker. Repeat verification lists each
-  target once, prioritizing confirmed changes over failed inspections
-  and complete findings over unrecognized fragments.
+[Validation](../internal/journal/run.go) rejects unsupported journal
+versions, invalid transitions and incomplete identities. Both files
+reject unknown or duplicate JSON fields, including case variants
+and escaped duplicates. A missing or false `start_error_was_empty`
+never establishes that a Docker error is new.
 
-Change daemon and client versions together while idle with no outstanding
-ticket. Before switching to a reader that only accepts string receipts,
-complete a clean hook pair with the current version. Never erase the
-journal or ticket to force a downgrade.
+Version 0.1.0 used the same lock and active filename. Finish any
+interrupted work with its original version. Leave its `last-end.json`
+in place. The new reader ignores that file. Follow the
+[upgrade steps](../README.md#upgrading-from-010) before switching versions.

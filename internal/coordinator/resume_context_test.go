@@ -37,9 +37,9 @@ func checkCancelledEndRetry(t *testing.T, stage string) {
 	end := func(ctx context.Context) error { return manager.End(ctx, cfg.StateDir, "daily", "ticket") }
 
 	// The first end sees a real service failure after the backup finished.
-	other := fake.states["id-other"]
+	other := fake.states[testID("other")]
 	fake.onStart = func(id string) error {
-		if id == "id-web" {
+		if id == testID("web") {
 			other.Name = "old"
 		}
 
@@ -56,7 +56,7 @@ func checkCancelledEndRetry(t *testing.T, stage string) {
 	}
 
 	other.Name = "other"
-	database := fake.states["id-db"]
+	database := fake.states[testID("db")]
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -118,8 +118,8 @@ type causeEngine struct {
 
 func (e causeEngine) Inspect(ctx context.Context, id string) (plan.Snapshot, error) {
 	// Only the final sweep inspects other after the web service starts.
-	if (!e.final && id == "id-db" && e.states[id].Status == "running") ||
-		(e.final && id == "id-other" && e.states["id-web"].Status == "running") {
+	if (!e.final && id == testID("db") && e.states[id].Status == "running") ||
+		(e.final && id == testID("other") && e.states[testID("web")].Status == "running") {
 		<-ctx.Done()
 
 		return plan.Snapshot{}, fmt.Errorf("inspect %s: %w", id, context.Cause(ctx))
@@ -160,11 +160,11 @@ func (tc deadlineCase) exercise(t *testing.T) {
 	cfg, fake := scenario(t)
 	if tc.blockRead != "final" {
 		// No independent branch may supply a second deadline error.
-		fake.states["id-other"].Status = "exited"
-		fake.states["id-db"].Health = "starting"
+		fake.states[testID("other")].Status = "exited"
+		fake.states[testID("db")].Health = "starting"
 	}
 
-	id := prepare(t, cfg, fake, coordinator.Command)
+	begin(t, cfg, fake)
 	manager := coordinator.Coordinator{Runtime: fake}
 
 	if tc.blockRead != "" {
@@ -176,7 +176,7 @@ func (tc deadlineCase) exercise(t *testing.T) {
 
 	start := time.Now()
 
-	err := manager.Finish(ctx, cfg.StateDir, id)
+	err := manager.End(ctx, cfg.StateDir, "daily", testTicket)
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != min(tc.callerLimit, 5*time.Second) {
 		t.Errorf("deadline: %v after %v", err, time.Since(start))
 	}
@@ -186,10 +186,10 @@ func (tc deadlineCase) exercise(t *testing.T) {
 	}
 
 	manager.Runtime = fake
-	fake.states["id-db"].Health = "healthy"
+	fake.states[testID("db")].Health = "healthy"
 
 	err = manager.Recover(t.Context(), cfg.StateDir)
-	if err != nil || countActions(fake.actions, "start id-db") != 1 {
+	if err != nil || countActions(fake.actions, "start "+testID("db")) != 1 {
 		t.Fatalf("recovery after interruption: %v, actions %v", err, fake.actions)
 	}
 
