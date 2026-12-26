@@ -138,7 +138,12 @@ lint.pre-commit: ## Run pre-commit on tracked and untracked source files
 
 ##@ Test
 
-.PHONY: test test.repeat test.coverage test.integration
+.PHONY: test test.repeat test.coverage test.check-coverage test.integration
+test test.repeat test.coverage: test.check-coverage
+
+test.check-coverage: ## Test the coverage checker with simulated go tool cover output
+	scripts/test-check-coverage.sh
+
 # Keep these recipes independent so a combined invocation runs both suites.
 test: ## Run tests with the race detector (ARGS= passes go test flags)
 	$(GO_TEST_CMD) -v -race $(GO_TEST_TAGS_FLAG) $(ARGS) $(GO_MOD_ID)/...
