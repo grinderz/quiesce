@@ -35,8 +35,14 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          # Keep lint and test caches separate. The Makefile pins golangci-lint.
+          cache-dependency-path: |
+            go.mod
+            Makefile
 
       - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          cache-dependency-glob: Makefile
 
       - name: go vet
         run: make lint.vet
